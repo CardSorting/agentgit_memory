@@ -165,7 +165,7 @@ export class Repository {
 
   // ─── Branch Operations ───
 
-  async createBranch(name: string, fromBranchOrNode?: string): Promise<void> {
+  async createBranch(name: string, fromBranchOrNode?: string, options: { isEphemeral?: boolean } = {}): Promise<void> {
     let headNodeId = '';
     if (fromBranchOrNode) {
       const branchDoc = await this.branchesCol.doc(fromBranchOrNode).get();
@@ -182,7 +182,8 @@ export class Repository {
     }
     await this.branchesCol.doc(name).set({
       name, head: headNodeId,
-      createdAt: admin.firestore.FieldValue.serverTimestamp()
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      isEphemeral: !!options.isEphemeral
     });
   }
 
@@ -339,7 +340,7 @@ export class Repository {
 
       const conflictResult = await this.calculateMerge(lcaId, sourceHead, targetHead);
       if (conflictResult.hasConflicts) {
-        throw new AgentGitError(`Merge conflicts in: ${conflictResult.conflicts.join(', ')}`, 'MERGE_CONFLICT');
+        throw new AgentGitError(`Merge conflicts in: ${conflictResult.conflicts.join(', ')}`, 'MERGE_CONFLICT', conflictResult.conflicts);
       }
 
       const resultNodeId = await this.commit(targetBranch, { tree: conflictResult.mergedTree }, author,
@@ -710,6 +711,17 @@ export class Repository {
   // ─── GC (Garbage Collection) ───
 
   async gc(): Promise<{ deletedCount: number }> {
+    // 1. Vaporize expired ephemeral Ghost Branches (older than 1 hour)
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    const expiredBranches = await this.branchesCol
+      .where('isEphemeral', '==', true)
+      .where('createdAt', '<', admin.firestore.Timestamp.fromDate(oneHourAgo))
+      .get();
+    
+    for (const doc of expiredBranches.docs) {
+      await doc.ref.delete();
+    }
+
     const reachable = new Set<string>();
     const branches = await this.branchesCol.get();
     const tags = await this.tagsCol.get();
@@ -855,6 +867,281 @@ export class Repository {
     await branchRef.update({ head: patch.targetNodeId });
     await this.recordRefLog(branch, branchDoc.data()?.head, patch.targetNodeId, author, 'commit', `Applied patch ${patch.targetNodeId}`);
     return patch.targetNodeId;
+  }
+
+  // ─── AUTONOMOUS INTELLIGENCE ───
+
+  /**
+   * Semantic Context Routing
+   * Analyzes history to find files frequently co-modified with the target file.
+   */
+  async getContextGraph(branch: string, filePath: string, limit: number = 50): Promise<{ path: string; weight: number }[]> {
+    const commits = await this.history(branch, 200); // Analyze last 200 commits for correlations
+    const normalizedTarget = filePath.replace(/^\/+/, '').replace(/\/\/+/g, '/');
+    const correlations: Record<string, number> = {};
+
+    for (let i = 0; i < commits.length - 1; i++) {
+      const curr = commits[i]!;
+      const prev = commits[i + 1]!;
+      const currTree = curr.data?.tree || curr.tree || {};
+      const prevTree = prev.data?.tree || prev.tree || {};
+
+      // Find all changed files in this commit
+      const changedFiles = new Set<string>();
+      for (const p of Object.keys(currTree)) {
+        if (currTree[p] !== prevTree[p]) changedFiles.add(p);
+      }
+      for (const p of Object.keys(prevTree)) {
+        if (!(p in currTree)) changedFiles.add(p);
+      }
+
+      // If the target file changed, increase weight of all other co-changed files
+      if (changedFiles.has(normalizedTarget)) {
+        changedFiles.delete(normalizedTarget);
+        for (const cochanged of changedFiles) {
+          correlations[cochanged] = (correlations[cochanged] || 0) + 1;
+        }
+      }
+    }
+
+    // Sort by descending correlation weight
+    const sorted = Object.entries(correlations)
+      .map(([path, weight]) => ({ path, weight }))
+      .sort((a, b) => b.weight - a.weight);
+
+    return sorted.slice(0, limit);
+  }
+
+  /**
+   * Chronological Time Travel
+   * Uses the reflog to safely rollback the branch to its exact state before the given timestamp.
+   */
+  async timeTravel(branch: string, targetTime: Date, author: string): Promise<string> {
+    return executor.execute(`time-travel:${branch}`, async () => {
+      // Find the first reflog entry older than the target time for this branch
+      const reflogSnapshot = await this.refLogCol
+        .where('ref', '==', branch)
+        .where('timestamp', '<', admin.firestore.Timestamp.fromDate(targetTime))
+        .orderBy('timestamp', 'desc')
+        .limit(1)
+        .get();
+
+      if (reflogSnapshot.empty) {
+        throw new AgentGitError(`No reflog entry found before ${targetTime.toISOString()}`, 'NOT_ENOUGH_HISTORY');
+      }
+
+      const targetEntry = reflogSnapshot.docs[0]!.data() as RefLogEntry;
+      // newHead represents the stable state *after* the operation completed just before targetTime. 
+      // If we want the state immediately *before* targetTime, targetEntry.newHead is the correct commit.
+      const safeNodeId = targetEntry.newHead;
+
+      await this.reset(branch, safeNodeId);
+      await this.recordRefLog(branch, null, safeNodeId, author, 'reset', `Time Travel to ${targetTime.toISOString()} (${safeNodeId})`);
+      
+      return safeNodeId;
+    });
+  }
+
+  // ─── AGENTIC SYMBIOSIS ───
+
+  /**
+   * Generates a high-level, RAG-ready structural changelog between two references.
+   */
+  async generateChangelog(baseRef: string, headRef: string): Promise<string> {
+    const baseId = await this.resolveRef(baseRef);
+    const headId = await this.resolveRef(headRef);
+    
+    if (baseId === headId) return 'No changes.';
+
+    const commits = await this.history(headId, 500); // Max 500 commits analyzed
+    const path: MemoryNode[] = [];
+    
+    let found = false;
+    for (const c of commits) {
+      path.push(c);
+      if (c.id === baseId) {
+        found = true;
+        break;
+      }
+    }
+
+    if (!found) throw new AgentGitError(`Base reference '${baseId}' not found in head's history`, 'NOT_ENOUGH_HISTORY');
+
+    // path is now head -> ... -> base+1 -> base
+    // Exclude base from the actual applied changes
+    const appliedCommits = path.slice(0, path.length - 1).reverse(); // Oldest to newest
+    
+    const authors = new Set<string>();
+    const filesModified = new Set<string>();
+    const messages: string[] = [];
+
+    const baseNode = path[path.length - 1]!;
+    const baseTree = baseNode.data?.tree || baseNode.tree || {};
+    const headNode = path[0]!;
+    const headTree = headNode.data?.tree || headNode.tree || {};
+
+    const added = [];
+    const removed = [];
+    const modified = [];
+
+    for (const f of Object.keys(headTree)) {
+      if (!(f in baseTree)) added.push(f);
+      else if (headTree[f] !== baseTree[f]) modified.push(f);
+    }
+    for (const f of Object.keys(baseTree)) {
+      if (!(f in headTree)) removed.push(f);
+    }
+
+    for (const c of appliedCommits) {
+      authors.add(c.author);
+      messages.push(`- [${c.id.substring(0, 7)}] ${c.author}: ${c.message}`);
+    }
+
+    return `CHANGELOG: ${baseRef} -> ${headRef}
+Authors: ${Array.from(authors).join(', ')}
+Total Commits: ${appliedCommits.length}
+
+Files Added (${added.length}): ${added.join(', ') || 'None'}
+Files Modified (${modified.length}): ${modified.join(', ') || 'None'}
+Files Removed (${removed.length}): ${removed.join(', ') || 'None'}
+
+Commit History:
+${messages.join('\n')}`;
+  }
+
+  /**
+   * Agentic Self-Healing: Finds the last previously known state of a deleted/corrupted file and restores it.
+   */
+  async recoverFile(branch: string, filePath: string, author: string): Promise<string> {
+    return executor.execute(`recover:${branch}:${filePath}`, async () => {
+      const normalizedPath = filePath.replace(/^\/+/, '').replace(/\/\/+/g, '/');
+      const commits = await this.history(branch, 200);
+
+      let lastKnownDocId: string | null = null;
+      let lastKnownCommit: string | null = null;
+
+      for (const commit of commits) {
+        const tree = commit.data?.tree || commit.tree || {};
+        if (normalizedPath in tree) {
+          lastKnownDocId = tree[normalizedPath] as string;
+          lastKnownCommit = commit.id;
+          break;
+        }
+      }
+
+      if (!lastKnownDocId) {
+        throw new AgentGitError(`Cannot recover '${normalizedPath}': file never existed in recent history.`, 'FILE_NOT_FOUND');
+      }
+
+      const branchDoc = await this.branchesCol.doc(branch).get();
+      if (!branchDoc.exists) throw new AgentGitError(`Branch ${branch} not found`, 'BRANCH_NOT_FOUND');
+      
+      const currentNodeId = branchDoc.data()?.head || null;
+      if (!currentNodeId) throw new AgentGitError(`Branch ${branch} has no head`, 'EMPTY_BRANCH');
+      
+      const headNode = await this.getNode(currentNodeId);
+      const headTree = headNode.data?.tree || headNode.tree || {};
+
+      if (headTree[normalizedPath] === lastKnownDocId) {
+        return headNode.id; // Already at the correct state
+      }
+
+      const newTree = { ...headTree, [normalizedPath]: lastKnownDocId };
+      return this.commit(branch, { tree: newTree }, author, `Recovered ${normalizedPath} from commit ${lastKnownCommit}`, {
+        metadata: { treeOp: 'recover', path: normalizedPath, recoveredFrom: lastKnownCommit }
+      });
+    });
+  }
+
+  // ─── HYPER-COGNITION ───
+
+  /**
+   * Identifies "Spaghetti Files" or architectural choke points.
+   * Ranks files based on Churn (how often modified) and Contention (how many agents modified it).
+   */
+  async detectChokepoints(branch: string, limit: number = 10): Promise<{ path: string; score: number; churn: number; authors: number }[]> {
+    const commits = await this.history(branch, 300); // Scan last 300 commits
+    
+    const stats: Record<string, { churn: number; authors: Set<string> }> = {};
+
+    for (let i = 0; i < commits.length - 1; i++) {
+      const curr = commits[i]!;
+      const prev = commits[i + 1]!;
+      const currTree = curr.data?.tree || curr.tree || {};
+      const prevTree = prev.data?.tree || prev.tree || {};
+
+      for (const p of Object.keys(currTree)) {
+        if (currTree[p] !== prevTree[p]) {
+          if (!stats[p]) stats[p] = { churn: 0, authors: new Set() };
+          stats[p]!.churn++;
+          stats[p]!.authors.add(curr.author);
+        }
+      }
+    }
+
+    const ranked = Object.entries(stats).map(([path, data]) => {
+      const authorCount = data.authors.size;
+      // Heuristic formula: Choke Point Score = Churn + (Authors^2)
+      // Highly contested files by multiple agents score exponentially worse.
+      const score = data.churn + Math.pow(authorCount, 2);
+      return { path, score, churn: data.churn, authors: authorCount };
+    }).sort((a, b) => b.score - a.score);
+
+    return ranked.slice(0, limit);
+  }
+
+  /**
+   * Recursive Semantic Impact Analysis.
+   * Walks the structural commit history to find secondary and tertiary dependencies.
+   */
+  async calculateBlastRadius(branch: string, filePath: string, maxDepth: number = 2): Promise<{ path: string; depth: number }[]> {
+    const radius = new Map<string, number>();
+    const queue: { path: string; depth: number }[] = [{ path: filePath, depth: 0 }];
+    radius.set(filePath, 0);
+
+    const fullHistory = await this.history(branch, 200);
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= maxDepth) continue;
+
+      // Extract context graph manually to pass cached history and prevent infinite recursion loops
+      const correlations: Record<string, number> = {};
+      const normalizedTarget = current.path.replace(/^\/+/, '').replace(/\/\/+/g, '/');
+
+      for (let i = 0; i < fullHistory.length - 1; i++) {
+        const curr = fullHistory[i]!;
+        const prev = fullHistory[i + 1]!;
+        const currTree = curr.data?.tree || curr.tree || {};
+        const prevTree = prev.data?.tree || prev.tree || {};
+
+        const changedFiles = new Set<string>();
+        for (const p of Object.keys(currTree)) if (currTree[p] !== prevTree[p]) changedFiles.add(p);
+        for (const p of Object.keys(prevTree)) if (!(p in currTree)) changedFiles.add(p);
+
+        if (changedFiles.has(normalizedTarget)) {
+          changedFiles.delete(normalizedTarget);
+          for (const cochanged of changedFiles) {
+            correlations[cochanged] = (correlations[cochanged] || 0) + 1;
+          }
+        }
+      }
+
+      // Add files with a high enough correlation string (e.g. co-modified at least 2 times) to the blast radius
+      for (const [coPath, weight] of Object.entries(correlations)) {
+        if (weight >= 2 && !radius.has(coPath)) {
+          radius.set(coPath, current.depth + 1);
+          queue.push({ path: coPath, depth: current.depth + 1 });
+        }
+      }
+    }
+
+    const results = Array.from(radius.entries())
+      .map(([path, depth]) => ({ path, depth }))
+      .filter(item => item.depth > 0) // Exclude the target file itself
+      .sort((a, b) => a.depth - b.depth);
+
+    return results;
   }
 }
 

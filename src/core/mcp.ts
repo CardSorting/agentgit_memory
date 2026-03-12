@@ -27,7 +27,8 @@ export class AgentGitMCP {
       async (args) => {
         try {
           const files = await this.repo.files().listFiles(args.branch, args.prefix);
-          return { content: [{ type: 'text', text: files.join('\n') }] };
+          const formatted = files.map(f => `${f.path} (${(f.size / 1024).toFixed(1)}kb)`).join('\n');
+          return { content: [{ type: 'text', text: formatted || 'No files found.' }] };
         } catch (e: any) {
           return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
         }
@@ -126,16 +127,22 @@ export class AgentGitMCP {
 
     this.server.tool(
       'agentgit_history',
-      'List commit history for a branch',
+      'List commit history for a branch with semantic filtering',
       {
         branch: z.string().describe('Branch name'),
-        limit: z.number().optional().default(10).describe('Max number of commits to return')
+        limit: z.number().optional().default(10).describe('Max number of commits to return'),
+        author: z.string().optional().describe('Filter by author name'),
+        messageRegex: z.string().optional().describe('Filter by commit message regex'),
       },
       async (args) => {
         try {
-          const history = await this.repo.history(args.branch, args.limit);
+          const options: any = { limit: args.limit };
+          if (args.author) options.author = args.author;
+          if (args.messageRegex) options.messageRegex = args.messageRegex;
+
+          const history = await this.repo.log(args.branch, options);
           const formatted = history.map(h => `[${h.id.substring(0, 7)}] ${h.author}: ${h.message} (${h.timestamp.toDate().toISOString()})`).join('\n');
-          return { content: [{ type: 'text', text: formatted || 'No history found.' }] };
+          return { content: [{ type: 'text', text: formatted || 'No history found matching criteria.' }] };
         } catch (e: any) {
           return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
         }
@@ -227,6 +234,13 @@ export class AgentGitMCP {
           const resultId = await this.repo.merge(args.source, args.target, args.author);
           return { content: [{ type: 'text', text: resultId ? `Successfully merged. New commit: ${resultId}` : 'Already up to date.' }] };
         } catch (e: any) {
+          // If the error contains a 'conflicts' payload, return it formatted for the agent
+          if (e.code === 'MERGE_CONFLICT' && e.conflicts) {
+            return { 
+              content: [{ type: 'text', text: `MERGE CONFLICT:\n${e.conflicts.join('\n')}\nPlease resolve these files manually and then commit.` }], 
+              isError: true 
+            };
+          }
           return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
         }
       }
@@ -244,6 +258,242 @@ export class AgentGitMCP {
         try {
           const resultId = await this.repo.cherryPick(args.nodeId, args.target, args.author);
           return { content: [{ type: 'text', text: `Successfully cherry-picked into ${resultId}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_compress_history',
+      'Compact the recent history of a branch into a single semantic summary node',
+      {
+        branch: z.string().describe('Branch name'),
+        summaryData: z.string().describe('The compacted JSON data representing the aggregated state/decisions'),
+        message: z.string().describe('Summary message describing what was compacted'),
+        author: z.string().describe('Author name')
+      },
+      async (args) => {
+        try {
+          let parsedData = {};
+          try { parsedData = JSON.parse(args.summaryData); } catch (e) { parsedData = { text: args.summaryData }; }
+          const commitId = await this.repo.summarize(args.branch, parsedData, args.author, args.message);
+          return { content: [{ type: 'text', text: `Successfully compacted history into summary node ${commitId}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_create_scratchpad',
+      'Create an isolated scratchpad branch for safe experimentation',
+      {
+        baseRef: z.string().describe('Branch or node to fork from (e.g. main)'),
+        scratchpadName: z.string().describe('Name for the new scratchpad branch')
+      },
+      async (args) => {
+        try {
+          await this.repo.createBranch(args.scratchpadName, args.baseRef);
+          return { content: [{ type: 'text', text: `Created isolated scratchpad branch '${args.scratchpadName}' from '${args.baseRef}'` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_context_graph',
+      'Analyze history to find files structurally correlated (frequently co-modified) with a target file.',
+      {
+        branch: z.string().describe('Branch name'),
+        path: z.string().describe('Target file path')
+      },
+      async (args) => {
+        try {
+          const graph = await this.repo.getContextGraph(args.branch, args.path);
+          const formatted = graph.map(g => `${g.path} (co-modified ${g.weight} times)`).join('\n');
+          return { content: [{ type: 'text', text: formatted || 'No structural correlations found.' }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_time_travel',
+      'Rollback a branch to its exact chronological state before a given ISO timestamp.',
+      {
+        branch: z.string().describe('Branch name'),
+        timestamp: z.string().describe('ISO 8601 timestamp (e.g. "2023-10-25T14:30:00Z")'),
+        author: z.string().describe('Author initiating the rollback')
+      },
+      async (args) => {
+        try {
+          const date = new Date(args.timestamp);
+          if (isNaN(date.getTime())) throw new Error('Invalid ISO timestamp');
+          const recoveryId = await this.repo.timeTravel(args.branch, date, args.author);
+          return { content: [{ type: 'text', text: `Time travel successful. Branch rolled back to node: ${recoveryId}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_blame',
+      'Identify the last agent/author and commit that modified a specific file.',
+      {
+        branch: z.string().describe('Branch name'),
+        path: z.string().describe('File path')
+      },
+      async (args) => {
+        try {
+          const blameInfo = await this.repo.blame(args.branch, args.path);
+          return { content: [{ type: 'text', text: `Last modified by: ${blameInfo.lastAuthor}\nCommit: ${blameInfo.lastNodeId}\nMessage: ${blameInfo.lastMessage}\nTime: ${blameInfo.lastTimestamp.toDate().toISOString()}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_revert',
+      'Invert a specific commit/decision without dropping subsequent history.',
+      {
+        branch: z.string().describe('Branch name'),
+        nodeId: z.string().describe('The ID of the commit to revert'),
+        author: z.string().describe('Author executing the revert')
+      },
+      async (args) => {
+        try {
+          const commitId = await this.repo.revert(args.branch, args.nodeId, args.author);
+          return { content: [{ type: 'text', text: `Successfully reverted ${args.nodeId}. Revert commit: ${commitId}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_claim_file',
+      'Claim a file for exclusive editing to prevent swarm merge conflicts.',
+      {
+        branch: z.string().describe('Branch name'),
+        path: z.string().describe('File path to claim'),
+        author: z.string().describe('Agent ID claiming the file')
+      },
+      async (args) => {
+        try {
+          await this.repo.files().claimFile(args.branch, args.path, args.author);
+          return { content: [{ type: 'text', text: `Successfully claimed ${args.path} on ${args.branch} for ${args.author}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_release_file',
+      'Release an exclusive file claim.',
+      {
+        branch: z.string().describe('Branch name'),
+        path: z.string().describe('File path to release'),
+        author: z.string().describe('Agent ID releasing the file')
+      },
+      async (args) => {
+        try {
+          await this.repo.files().releaseFile(args.branch, args.path, args.author);
+          return { content: [{ type: 'text', text: `Successfully released claim on ${args.path} for ${args.author}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_generate_changelog',
+      'Generate a structural RAG-ready changelog summarizing the cumulative differences between two refs.',
+      {
+        baseRef: z.string().describe('The starting reference or branch (e.g., main)'),
+        headRef: z.string().describe('The ending reference or branch (e.g., feature-branch)')
+      },
+      async (args) => {
+        try {
+          const changelog = await this.repo.generateChangelog(args.baseRef, args.headRef);
+          return { content: [{ type: 'text', text: changelog }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_recover_dropped_file',
+      'Agentic Self-Healing: Scan history to find the last known state of a deleted file and resurrect it.',
+      {
+        branch: z.string().describe('Branch where the file was lost'),
+        path: z.string().describe('Path to the lost file'),
+        author: z.string().describe('Agent triggering the recovery')
+      },
+      async (args) => {
+        try {
+          const commitId = await this.repo.recoverFile(args.branch, args.path, args.author);
+          return { content: [{ type: 'text', text: `Successfully recovered ${args.path} in new commit ${commitId}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_detect_chokepoints',
+      'Hyper-Cognition: Identify bottleneck files that have ultra-high churn and are frequently modified by multiple agents contemporaneously.',
+      {
+        branch: z.string().describe('Branch name'),
+        limit: z.number().optional().default(10).describe('Max number of files to return')
+      },
+      async (args) => {
+        try {
+          const chokepoints = await this.repo.detectChokepoints(args.branch, args.limit);
+          const formatted = chokepoints.map(c => `${c.path} (Score: ${c.score} | Churn: ${c.churn} | Authors: ${c.authors})`).join('\n');
+          return { content: [{ type: 'text', text: formatted || 'No significant choke points found.' }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_blast_radius',
+      'Hyper-Cognition: Recursively analyze history to determine what secondary and tertiary files are semantically coupled with the given file.',
+      {
+        branch: z.string().describe('Branch name'),
+        path: z.string().describe('Target file path'),
+        maxDepth: z.number().optional().default(2).describe('Depth of recursive analysis (e.g. 2)')
+      },
+      async (args) => {
+        try {
+          const blastRadius = await this.repo.calculateBlastRadius(args.branch, args.path, args.maxDepth);
+          const formatted = blastRadius.map(b => `${b.path} (Depth: ${b.depth})`).join('\n');
+          return { content: [{ type: 'text', text: formatted || 'No measurable blast radius dependencies found.' }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_create_ghost_branch',
+      'Create an ephemeral testing branch that automatically self-destructs after 1 hour (Zero DB bloat).',
+      {
+        baseRef: z.string().describe('Branch or node to fork from'),
+        ghostName: z.string().describe('Name for the new ghost branch')
+      },
+      async (args) => {
+        try {
+          await this.repo.createBranch(args.ghostName, args.baseRef, { isEphemeral: true });
+          return { content: [{ type: 'text', text: `Created ghost branch '${args.ghostName}'. It will self-destruct in 60 minutes.` }] };
         } catch (e: any) {
           return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
         }

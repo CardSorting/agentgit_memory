@@ -24,10 +24,15 @@ export type AgentGitErrorCode =
   | 'CONNECTION_FAILED'
   | 'DB_NOT_READY'
   | 'LOCK_TIMEOUT'
+  | 'FILE_LOCKED'
   | 'WATCHER_ALREADY_RUNNING';
 
 export class AgentGitError extends Error {
-  constructor(message: string, public code: AgentGitErrorCode) {
+  constructor(
+    message: string, 
+    public code: AgentGitErrorCode, 
+    public conflicts?: string[]
+  ) {
     super(message);
     this.name = 'AgentGitError';
   }

@@ -33,6 +33,10 @@ export class FileTree {
     return this.db.collection(`${this.repo.getBasePath()}/files`);
   }
 
+  private getClaimsCol(branch: string) {
+    return this.db.collection(`${this.repo.getBasePath()}/branches/${branch}/claims`);
+  }
+
   /** Deterministic document ID from file content and encoding (CAS) */
   private fileDocId(content: string, encoding: string): string {
     return crypto.createHash('sha256')
@@ -61,6 +65,8 @@ export class FileTree {
     if (!normalizedPath) {
       throw new AgentGitError('File path cannot be empty', 'INVALID_PATH');
     }
+
+    await this.checkClaim(branch, normalizedPath, author);
 
     const ignoreRules = await AgentIgnore.load(this, branch);
     if (ignoreRules.isIgnored(normalizedPath)) {
@@ -152,6 +158,8 @@ export class FileTree {
   async deleteFile(branch: string, path: string, author: string, options: { message?: string } = {}): Promise<string> {
     const normalizedPath = this.normalizePath(path);
     
+    await this.checkClaim(branch, normalizedPath, author);
+
     const ignoreRules = await AgentIgnore.load(this, branch);
     if (ignoreRules.isIgnored(normalizedPath)) {
       throw new AgentGitError(`Cannot delete ignored path: ${normalizedPath}`, 'IGNORED_PATH');
@@ -173,24 +181,33 @@ export class FileTree {
 
   /**
    * List all files on a branch, optionally filtered by a directory prefix.
+   * Returns paths alongside their structural file sizes for LLM context management.
    */
-  async listFiles(branch: string, prefix?: string): Promise<string[]> {
+  async listFiles(branch: string, prefix?: string): Promise<{path: string, size: number}[]> {
     const currentNode = await this.repo.checkout(branch);
     if (!currentNode?.tree) {
       return [];
     }
 
-    let paths = Object.keys(currentNode.tree);
+    let entries = Object.entries(currentNode.tree);
 
     const ignoreRules = await AgentIgnore.load(this, branch);
-    paths = paths.filter(p => !ignoreRules.isIgnored(p));
+    entries = entries.filter(([p]) => !ignoreRules.isIgnored(p));
 
     if (prefix) {
       const normalizedPrefix = this.normalizePath(prefix);
-      paths = paths.filter(p => p.startsWith(normalizedPrefix));
+      entries = entries.filter(([p]) => p.startsWith(normalizedPrefix));
     }
 
-    return paths.sort();
+    // Resolve file sizes to give agents context on token usage
+    const result: {path: string, size: number}[] = [];
+    for (const [path, docId] of entries) {
+      const doc = await this.filesCol.doc(docId).get();
+      const size = doc.exists ? (doc.data()?.size || 0) : 0;
+      result.push({ path, size });
+    }
+
+    return result.sort((a, b) => a.path.localeCompare(b.path));
   }
 
   /**
@@ -224,5 +241,58 @@ export class FileTree {
       }
     }
     return subs;
+  }
+
+  // ─── AGENTIC SWARM FILE CLAIMING ───
+
+  /**
+   * Internal claim validator. Throws FILE_LOCKED if another agent holds the claim.
+   */
+  private async checkClaim(branch: string, normalizedPath: string, author: string): Promise<void> {
+    const encodedPath = encodeURIComponent(normalizedPath);
+    const claimDoc = await this.getClaimsCol(branch).doc(encodedPath).get();
+    
+    if (claimDoc.exists) {
+      const claimer = claimDoc.data()?.author;
+      if (claimer && claimer !== author) {
+        throw new AgentGitError(`File '${normalizedPath}' is currently locked/claimed by agent: ${claimer}`, 'FILE_LOCKED');
+      }
+    }
+  }
+
+  /**
+   * Claim a file for exclusive swarm editing. Prevents other agents from modifying it.
+   */
+  async claimFile(branch: string, path: string, author: string): Promise<void> {
+    const normalizedPath = this.normalizePath(path);
+    const encodedPath = encodeURIComponent(normalizedPath);
+    const claimRef = this.getClaimsCol(branch).doc(encodedPath);
+
+    await this.db.runTransaction(async (t) => {
+      const doc = await t.get(claimRef);
+      if (doc.exists && doc.data()?.author !== author) {
+        throw new AgentGitError(`Cannot claim '${normalizedPath}', already claimed by ${doc.data()?.author}`, 'FILE_LOCKED');
+      }
+      t.set(claimRef, { author, timestamp: admin.firestore.Timestamp.now() });
+    });
+  }
+
+  /**
+   * Release a previously claimed file.
+   */
+  async releaseFile(branch: string, path: string, author: string): Promise<void> {
+    const normalizedPath = this.normalizePath(path);
+    const encodedPath = encodeURIComponent(normalizedPath);
+    const claimRef = this.getClaimsCol(branch).doc(encodedPath);
+
+    await this.db.runTransaction(async (t) => {
+      const doc = await t.get(claimRef);
+      if (doc.exists) {
+        if (doc.data()?.author !== author) {
+          throw new AgentGitError(`Cannot release '${normalizedPath}', it is owned by ${doc.data()?.author}`, 'FILE_LOCKED');
+        }
+        t.delete(claimRef);
+      }
+    });
   }
 }
