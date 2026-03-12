@@ -6,54 +6,59 @@ import * as admin from 'firebase-admin';
 
 export interface WorkspaceInfo {
   userId: string;
-  projectId: string;
+  workspaceId: string;
   createdAt: admin.firestore.Timestamp;
 }
 
 /**
- * Workspace scopes all AgentGit operations to a specific user and project.
- * Firestore path: users/{userId}/projects/{projectId}/repos/...
+ * Workspace scopes AgentGit operations to a specific user silo.
+ * Repositories are stored at users/{userId}/repositories/...
  */
 export class Workspace {
   private db: admin.firestore.Firestore;
   readonly userId: string;
-  readonly projectId: string;
+  readonly workspaceId: string;
 
-  constructor(connection: Connection, userId: string, projectId: string, private taskId?: string) {
+  constructor(connection: Connection, userId: string, workspaceId: string, private taskId?: string) {
     if (!userId || !userId.trim()) {
       throw new AgentGitError('userId is required', 'INVALID_USER_ID');
     }
-    if (!projectId || !projectId.trim()) {
-      throw new AgentGitError('projectId is required', 'INVALID_PROJECT_ID');
+    if (!workspaceId || !workspaceId.trim()) {
+      throw new AgentGitError('workspaceId is required', 'INVALID_WORKSPACE_ID');
     }
     this.db = connection.getFirestore();
     this.userId = userId.trim();
-    this.projectId = projectId.trim();
+    this.workspaceId = workspaceId.trim();
   }
 
-  /** Base Firestore path for this workspace */
-  get basePath(): string {
-    return `users/${this.userId}/projects/${this.projectId}`;
+  /** Base Firestore path for this specific workspace metadata */
+  get workspacePath(): string {
+    return `users/${this.userId}/workspaces/${this.workspaceId}`;
+  }
+  
+  /** Base path for the user silo where repositories live */
+  get userBasePath(): string {
+    return `users/${this.userId}`;
   }
 
   private get reposCol() {
-    return this.db.collection(`${this.basePath}/repos`);
+    return this.db.collection(`${this.userBasePath}/repositories`);
   }
 
-  private get projectRef() {
-    return this.db.doc(`users/${this.userId}/projects/${this.projectId}`);
+  private get workspaceRef() {
+    return this.db.doc(this.workspacePath);
   }
 
   private get userRef() {
-    return this.db.doc(`users/${this.userId}`);
+    return this.db.doc(this.userBasePath);
   }
 
   /**
-   * Initialize the workspace in Firestore, creating user and project docs if they
+   * Initialize the workspace in Firestore, creating user and workspace docs if they
    * don't exist.
    */
   async init(): Promise<void> {
-    await executor.execute(`workspace:init:${this.userId}:${this.projectId}`, async () => {
+    await executor.execute(`workspace:init:${this.userId}:${this.workspaceId}`, async () => {
       const userDoc = await this.userRef.get();
       if (!userDoc.exists) {
         await this.userRef.set({
@@ -61,10 +66,10 @@ export class Workspace {
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
         });
       }
-      const projectDoc = await this.projectRef.get();
-      if (!projectDoc.exists) {
-        await this.projectRef.set({
-          projectId: this.projectId,
+      const wsDoc = await this.workspaceRef.get();
+      if (!wsDoc.exists) {
+        await this.workspaceRef.set({
+          workspaceId: this.workspaceId,
           userId: this.userId,
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
         });
@@ -73,22 +78,23 @@ export class Workspace {
   }
 
   /**
-   * Create a new repository in this workspace and return a Repository handle.
+   * Create a new repository in this user's silo and return a Repository handle.
    */
   async createRepo(repoId: string, defaultBranch: string = 'main'): Promise<Repository> {
     return executor.execute(`repo:create:${repoId}`, async () => {
       const repoRef = this.reposCol.doc(repoId);
       const existing = await repoRef.get();
       if (existing.exists) {
-        throw new AgentGitError(`Repository '${repoId}' already exists in this workspace`, 'REPO_EXISTS');
+        throw new AgentGitError(`Repository '${repoId}' already exists for this user`, 'REPO_EXISTS');
       }
       await repoRef.set({
         repoId,
+        workspaceId: this.workspaceId,
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
         defaultBranch,
       });
 
-      const repo = new Repository(this.db, `${this.basePath}/repos/${repoId}`);
+      const repo = new Repository(this.db, `${this.userBasePath}/repositories/${repoId}`);
       if (this.taskId) repo.setTaskId(this.taskId);
       await repo.createBranch(defaultBranch);
       return repo;
@@ -104,13 +110,13 @@ export class Workspace {
     if (!doc.exists) {
       throw new AgentGitError(`Repository '${repoId}' not found`, 'REPO_NOT_FOUND');
     }
-    const repo = new Repository(this.db, `${this.basePath}/repos/${repoId}`);
+    const repo = new Repository(this.db, `${this.userBasePath}/repositories/${repoId}`);
     if (this.taskId) repo.setTaskId(this.taskId);
     return repo;
   }
 
   /**
-   * List all repositories in this workspace.
+   * List all repositories in this workspace (filtered by workspaceId).
    */
   /**
    * List repositories in this workspace with pagination.
@@ -122,6 +128,9 @@ export class Workspace {
       const doc = await this.reposCol.doc(options.startAfter).get();
       if (doc.exists) query = query.startAfter(doc);
     }
+    // Filter repos by workspaceId since they are now in a shared user collection
+    query = query.where('workspaceId', '==', this.workspaceId);
+    
     const snapshot = await query.get();
     return snapshot.docs.map(doc => doc.id);
   }
@@ -200,7 +209,7 @@ export class Workspace {
         }
       }
 
-      const repo = new Repository(this.db, `${this.basePath}/repos/${newRepoId}`);
+      const repo = new Repository(this.db, `${this.userBasePath}/repositories/${newRepoId}`);
       if (this.taskId) repo.setTaskId(this.taskId);
       return repo;
     });
@@ -297,6 +306,7 @@ export class Workspace {
     const newRepoRef = this.reposCol.doc(newRepoId);
     await newRepoRef.set({
       repoId: newRepoId,
+      workspaceId: this.workspaceId,
       forkedFromRemote: remoteRepo.getBasePath(),
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
@@ -317,7 +327,7 @@ export class Workspace {
         i += CHUNK_SIZE;
       }
     }
-    const repo = new Repository(this.db, `${this.basePath}/repos/${newRepoId}`);
+    const repo = new Repository(this.db, `${this.userBasePath}/repositories/${newRepoId}`);
     if (this.taskId) repo.setTaskId(this.taskId);
     return repo;
   }

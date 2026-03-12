@@ -4,7 +4,7 @@ import { FileTree } from './file-tree.js';
 import { executor } from './executor.js';
 import { EnvironmentTracker } from './tracker.js';
 import { TaskMutex } from './mutex.js';
-import * as admin from 'firebase-admin';
+import admin from 'firebase-admin';
 
 // ─── Interfaces ───
 

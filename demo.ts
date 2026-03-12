@@ -3,8 +3,12 @@ import { Connection, Workspace } from './src/index.js';
 async function hyperDemo() {
   console.log('🌌 AgentGit — Hyper-Mirror (Final Tier) Demo\n');
 
+  if (!process.env.FIRESTORE_EMULATOR_HOST) {
+    process.env.FIRESTORE_EMULATOR_HOST = 'localhost:8080';
+  }
+
   const conn = new Connection({ projectId: 'hyper-mirror-demo' });
-  const ws = new Workspace(conn, 'power-user', 'project-omega');
+  const ws = new Workspace(conn, 'power-user', 'workspace-omega');
   await ws.init();
 
   const repo = await ws.createRepo('hyper-repo');

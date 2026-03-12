@@ -1,6 +1,6 @@
 import { AgentGitError } from './errors.js';
 import type { Repository, MemoryNode } from './repository.js';
-import * as admin from 'firebase-admin';
+import admin from 'firebase-admin';
 import * as crypto from 'node:crypto';
 import { AgentIgnore } from './ignore.js';
 

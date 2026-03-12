@@ -1,4 +1,4 @@
-import { Connection, Workspace } from './src/core/index.js';
+import { Connection, Workspace } from './src/index.js';
 import * as admin from 'firebase-admin';
 
 async function verifyCAS() {
@@ -31,7 +31,7 @@ async function verifyCAS() {
     console.error("❌ CAS Verification Failed: Same content resulted in different IDs.");
   }
 
-  await ws.deleteRepo(repo.basePath.split('/').pop()!);
+  await ws.deleteRepo(repo.getBasePath().split('/').pop()!);
 }
 
 // verifyCAS().catch(console.error);

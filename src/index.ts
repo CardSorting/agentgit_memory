@@ -8,3 +8,4 @@ export * from './core/tracker.js';
 export * from './core/watcher.js';
 export * from './core/ignore.js';
 export * from './core/mcp.js';
+export * from './core/agent-context.js';

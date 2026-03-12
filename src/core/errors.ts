@@ -1,6 +1,7 @@
 export type AgentGitErrorCode = 
   | 'INVALID_USER_ID'
   | 'INVALID_PROJECT_ID'
+  | 'INVALID_WORKSPACE_ID'
   | 'REPO_EXISTS'
   | 'REPO_NOT_FOUND'
   | 'BRANCH_NOT_FOUND'

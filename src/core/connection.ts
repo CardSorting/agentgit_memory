@@ -1,4 +1,4 @@
-import * as admin from 'firebase-admin';
+import admin from 'firebase-admin';
 import { AgentGitError } from './errors.js';
 
 export interface AgentGitConfig {
@@ -12,7 +12,7 @@ export class Connection {
 
   constructor(config?: AgentGitConfig) {
     try {
-      if (!admin.apps.length) {
+      if (!admin.apps || !admin.apps.length) {
         const options: admin.AppOptions = {
           credential: config?.credential ? admin.credential.cert(config.credential) : admin.credential.applicationDefault()
         };
