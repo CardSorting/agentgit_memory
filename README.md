@@ -20,12 +20,21 @@ Connect AgentGit to your favorite AI tools (like Cursor, Claude Desktop, or Wind
 - `agentgit_diff`: Instant comparison between refs.
 - `agentgit_history`: Full lineage tracking.
 - `agentgit_status`: Repo health overview.
+- `agentgit_semantic_search`: Auto-embedded vector retrieval.
+- `agentgit_traverse_graph`: Multi-hop relationship discovery.
 
 ### 📊 Intelligence Telemetry
 Every commit is enriched with system-level context and usage tracking.
 - **Cost Estimation**: Automatic calculation of LLM API costs per commit.
 - **Environment Tracking**: OS, Node version, and timestamp snapshots.
 - **Usage Reports**: Generate detailed summaries of agent resource consumption.
+
+### 🧠 Semantic Memory & Knowledge Graph
+AgentGit functions as a high-fidelity graph memory layer for agents.
+- **Bidirectional Reasoning**: Every knowledge node maintains `inboundEdges` for reverse impact analysis.
+- **Multimodal Embeddings**: Native integration with **Gemini Embedding 2** (multimodal vector space).
+- **Semantic Search**: Natural language retrieval powered by cosine similarity (Vertex AI supported).
+- **Multi-hop Traversal**: Discover interconnected context across N hops with edge type/weight filtering.
 
 ---
 
@@ -91,6 +100,9 @@ console.log(`Commit ${status.headNodeId} cost: $${status.usage?.totalCost}`);
 | `bisect()` | Automated binary search for bad commits. |
 | `stash()` | Temporary state storage without commits. |
 | `summarize()` | Memory compaction for long histories. |
+| `query_graph()`| Tag-based knowledge retrieval. |
+| `traverse()` | Multi-hop graph exploration. |
+| `semantic_search()`| Vector similarity ranking. |
 
 ---
 
