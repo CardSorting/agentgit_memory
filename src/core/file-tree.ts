@@ -143,9 +143,11 @@ export class FileTree {
 
     let entries: Record<string, TreeEntry> = {};
     if (currentRootHash) {
-      const snap = await transaction.get(this.repo.getTreesCol().doc(currentRootHash));
-      if (snap.exists) {
-        entries = { ...(snap.data() as TreeSnapshot).entries };
+      // OPTIMIZATION: Read directly from L1 Cache or casual database fetch via Repository
+      // Transactional locks on CAS hashes are dead-weight since the hashes point to immutable data.
+      const snap = await this.repo.readTree(currentRootHash);
+      if (snap && snap.entries) {
+        entries = { ...snap.entries };
       }
     }
 
@@ -324,16 +326,36 @@ export class FileTree {
 
     if (entries.length === 0) return [];
 
-    // BATCH OPTIMIZATION: Resolve all file sizes in a single round-trip using db.getAll()
-    const docRefs = entries.map(([_, docId]) => this.filesCol.doc(docId));
-    const snaps = await this.db.getAll(...docRefs);
-    
     const result: {path: string, size: number}[] = [];
-    snaps.forEach((snap, i) => {
-      const path = entries[i]![0];
-      const size = snap.exists ? (snap.data()?.size || 0) : 0;
-      result.push({ path, size });
-    });
+    const missingDocs: { path: string, docId: string }[] = [];
+
+    // L1 CACHE PRE-FETCH: Resolve all sizes possible from RAM instantly
+    for (const [path, docId] of entries) {
+      const cached = this.repo.getFileCache().get(docId);
+      if (cached) {
+        result.push({ path, size: cached.size || 0 });
+      } else {
+        missingDocs.push({ path, docId });
+      }
+    }
+
+    // BATCH OPTIMIZATION: Only hit Firestore for blobs completely missing from RAM
+    if (missingDocs.length > 0) {
+      const docRefs = missingDocs.map(item => this.filesCol.doc(item.docId));
+      const snaps = await this.db.getAll(...docRefs);
+      
+      snaps.forEach((snap, i) => {
+        const item = missingDocs[i]!;
+        let size = 0;
+        if (snap.exists) {
+           const data = snap.data() as FileEntry;
+           size = data.size || 0;
+           // Warm the cache for future `listFiles` hits
+           this.repo.getFileCache().set(item.docId, data);
+        }
+        result.push({ path: item.path, size });
+      });
+    }
 
     return result.sort((a, b) => a.path.localeCompare(b.path));
   }
