@@ -216,11 +216,16 @@ export class Repository {
             throw new AgentGitError(`Branch ${branchName} not found.`, 'BRANCH_NOT_FOUND');
           }
           const parentId = branchDoc.data()?.head || null;
+          const usage = options.usage ? {
+            ...options.usage,
+            totalCost: options.usage.totalCost || EnvironmentTracker.estimateCost(options.usage)
+          } : undefined;
+
           const newNode: MemoryNode = {
             id: nodeId, parentId, data, message, author,
             timestamp: admin.firestore.Timestamp.now(),
             type: options.type || 'snapshot',
-            usage: options.usage || undefined,
+            usage,
             metadata: {
               ...options.metadata,
               environment: EnvironmentTracker.capture(),

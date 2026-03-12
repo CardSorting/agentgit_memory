@@ -106,6 +106,57 @@ export class AgentGitMCP {
         }
       }
     );
+
+    this.server.tool(
+      'agentgit_diff',
+      'Compare two refs (branch, tag, or commit ID)',
+      {
+        refA: z.string().describe('First ref to compare'),
+        refB: z.string().describe('Second ref to compare')
+      },
+      async (args) => {
+        try {
+          const diff = await this.repo.diff(args.refA, args.refB);
+          return { content: [{ type: 'text', text: JSON.stringify(diff, null, 2) }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_history',
+      'List commit history for a branch',
+      {
+        branch: z.string().describe('Branch name'),
+        limit: z.number().optional().default(10).describe('Max number of commits to return')
+      },
+      async (args) => {
+        try {
+          const history = await this.repo.history(args.branch, args.limit);
+          const formatted = history.map(h => `[${h.id.substring(0, 7)}] ${h.author}: ${h.message} (${h.timestamp.toDate().toISOString()})`).join('\n');
+          return { content: [{ type: 'text', text: formatted || 'No history found.' }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_status',
+      'Get repository and branch overview',
+      {
+        branch: z.string().describe('Branch name')
+      },
+      async (args) => {
+        try {
+          const status = await this.repo.status(args.branch);
+          return { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
   }
 
   /**
