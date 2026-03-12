@@ -8,6 +8,7 @@ export interface WorkspaceInfo {
   userId: string;
   workspaceId: string;
   createdAt: admin.firestore.Timestamp;
+  sharedMemoryLayer?: string[];
 }
 
 /**
@@ -18,6 +19,7 @@ export class Workspace {
   private db: admin.firestore.Firestore;
   readonly userId: string;
   readonly workspaceId: string;
+  public sharedMemoryLayer: string[] = [];
 
   constructor(connection: Connection, userId: string, workspaceId: string, private taskId?: string) {
     if (!userId || !userId.trim()) {
@@ -71,8 +73,12 @@ export class Workspace {
         await this.workspaceRef.set({
           workspaceId: this.workspaceId,
           userId: this.userId,
+          sharedMemoryLayer: [],
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
         });
+        this.sharedMemoryLayer = [];
+      } else {
+        this.sharedMemoryLayer = wsDoc.data()?.sharedMemoryLayer || [];
       }
     });
   }

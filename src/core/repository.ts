@@ -40,6 +40,7 @@ export interface MemoryNode {
     treeHash?: string;
     isHierarchical?: boolean;
     taskId?: string;
+    decisionIds?: string[];
     environment?: any;
     [key: string]: any;
   } | undefined;
@@ -283,7 +284,7 @@ export class Repository {
 
   async commit(
     branchName: string, data: any, author: string, message: string = '',
-    options: { type?: 'snapshot' | 'summary' | 'diff'; usage?: Usage; metadata?: Record<string, any> } = {}
+    options: { type?: 'snapshot' | 'summary' | 'diff'; usage?: Usage; metadata?: Record<string, any>; decisionIds?: string[] } = {}
   ): Promise<string> {
     return executor.execute(`commit:${branchName}`, async () => {
       return TaskMutex.runExclusive(`branch:${this.basePath}:${branchName}`, async () => {
@@ -354,7 +355,7 @@ export class Repository {
     data: any,
     author: string,
     message: string = '',
-    options: { type?: 'snapshot' | 'summary' | 'diff'; usage?: Usage; metadata?: Record<string, any> } = {}
+    options: { type?: 'snapshot' | 'summary' | 'diff'; usage?: Usage; metadata?: Record<string, any>; decisionIds?: string[] } = {}
   ): Promise<void> {
     const branchRef = this.branchesCol.doc(branchName);
     const nodeRef = this.nodesCol.doc(nodeId);
@@ -382,6 +383,7 @@ export class Repository {
       usage,
       metadata: {
         ...options.metadata,
+        decisionIds: options.decisionIds || [],
         environment: EnvironmentTracker.capture(),
         ...(this.taskId ? { taskId: this.taskId } : {})
       },

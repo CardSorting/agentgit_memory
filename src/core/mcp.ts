@@ -63,11 +63,16 @@ export class AgentGitMCP {
         branch: z.string().describe('Branch name'),
         path: z.string().describe('Path to write'),
         content: z.string().describe('File content'),
-        message: z.string().describe('Commit message')
+        message: z.string().describe('Commit message'),
+        decisionIds: z.string().optional().describe('Comma-separated Knowledge Base Decision IDs to link to this commit')
       },
       async (args) => {
         try {
-          const commitId = await this.repo.files().writeFile(args.branch, args.path, args.content, 'AgentGitMCP', { message: args.message });
+          const decisionIds = args.decisionIds ? args.decisionIds.split(',').map(id => id.trim()) : undefined;
+          const commitId = await this.repo.files().writeFile(args.branch, args.path, args.content, 'AgentGitMCP', { 
+            message: args.message,
+            decisionIds
+          });
           return { content: [{ type: 'text', text: `Successfully wrote file and created commit ${commitId}` }] };
         } catch (e: any) {
           return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
@@ -540,7 +545,8 @@ export class AgentGitMCP {
           query: z.string().describe('Substring query to search within content'),
           tags: z.string().optional().describe('Comma-separated tags to filter by'),
           limit: z.number().optional().default(10).describe('Max results'),
-          queryEmbeddingJson: z.string().optional().describe('Optional JSON array of numbers representing the query embedding vector for cosine similarity ranking')
+          queryEmbeddingJson: z.string().optional().describe('Optional JSON array of numbers representing the query embedding vector for cosine similarity ranking'),
+          augmentWithGraph: z.boolean().optional().default(false).describe('If true, perform 1-hop traversal from top results to include neighboring context')
         },
         async (args) => {
           try {
@@ -549,7 +555,7 @@ export class AgentGitMCP {
             if (args.queryEmbeddingJson) {
               queryEmbedding = JSON.parse(args.queryEmbeddingJson);
             }
-            const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit, queryEmbedding);
+            const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit, queryEmbedding, { augmentWithGraph: args.augmentWithGraph });
             const formatted = results.map((r: any) => `[${r.itemId}] (${r.type}) conf:${r.confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\n${r.content}`).join('\n\n');
             return { content: [{ type: 'text', text: formatted || 'No knowledge graph nodes found matching criteria.' }] };
           } catch (e: any) {
@@ -613,6 +619,22 @@ export class AgentGitMCP {
           try {
             await this.agentContext!.appendMemoryLayer(args.agentId, args.memory);
             return { content: [{ type: 'text', text: `Successfully appended memory to ${args.agentId}'s memory layer.` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_append_shared_memory',
+        'Contribute a global rule, fact or guideline to the swarm-wide shared memory layer (The "Shared Rulebook").',
+        {
+          memory: z.string().describe('The context or directive string to share with the entire swarm')
+        },
+        async (args) => {
+          try {
+            await this.agentContext!.appendSharedMemory(args.memory);
+            return { content: [{ type: 'text', text: `Successfully appended memory to the swarm-wide shared rulebook.` }] };
           } catch (e: any) {
             return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
           }
@@ -805,12 +827,13 @@ export class AgentGitMCP {
         {
           query: z.string().describe('Natural language search query'),
           tags: z.string().optional().describe('Comma-separated tags to filter by'),
-          limit: z.number().optional().default(10).describe('Max results')
+          limit: z.number().optional().default(10).describe('Max results'),
+          augmentWithGraph: z.boolean().optional().default(false).describe('If true, perform 1-hop traversal from top results to include neighboring context')
         },
         async (args) => {
           try {
             const tagsArray = args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined;
-            const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit);
+            const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit, undefined, { augmentWithGraph: args.augmentWithGraph });
             const formatted = results.map((r: any) => {
               const embDims = r.embedding ? r.embedding.length : 0;
               return `[${r.itemId}] (${r.type}) conf:${r.confidence ?? 1.0} embed:${embDims}d tags:[${r.tags?.join(', ')}]\n${r.content}`;

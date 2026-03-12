@@ -62,7 +62,7 @@ export class FileTree {
     path: string,
     content: string,
     author: string,
-    options: { encoding?: 'utf-8' | 'base64'; message?: string } = {}
+    options: { encoding?: 'utf-8' | 'base64'; message?: string; decisionIds?: string[] | undefined } = {}
   ): Promise<string> {
     const normalizedPath = this.normalizePath(path);
     if (!normalizedPath) {

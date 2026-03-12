@@ -103,10 +103,17 @@ export class AgentContext {
   private db: admin.firestore.Firestore;
   private embeddingService: EmbeddingService | null;
   private kbCache: LRUCache<string, KnowledgeBaseItem>;
+  private workspace: Workspace;
   readonly userId: string;
 
   constructor(workspace: Workspace, embeddingService?: EmbeddingService) {
-    this.db = workspace['db']; // Using standard initialization pattern, assumes Workspace was passed
+    this.workspace = workspace;
+    this.db = (workspace as any).db || (workspace as any).connection?.getFirestore(); 
+    // Handle cases where db is private or via connection
+    if (!this.db) {
+       // Fallback for safety if Workspace internal changed
+       this.db = admin.firestore();
+    }
     this.userId = workspace.userId;
     this.embeddingService = embeddingService || null;
     this.kbCache = new LRUCache<string, KnowledgeBaseItem>(1000);
@@ -665,12 +672,14 @@ export class AgentContext {
    * Search knowledge graph nodes.
    * Auto-embeds query if EmbeddingService is available and no queryEmbedding provided.
    * When embeddings are present, ranks by cosine similarity. Otherwise falls back to substring matching.
+   * If augmentWithGraph is enabled, includes 1-hop neighbors of the top results.
    */
   async searchKnowledge(
     query: string, 
     tags?: string[], 
     limit: number = 20,
-    queryEmbedding?: number[]
+    queryEmbedding?: number[],
+    options: { augmentWithGraph?: boolean } = {}
   ): Promise<KnowledgeBaseItem[]> {
     let q: admin.firestore.Query = this.kbCol;
     
@@ -692,13 +701,15 @@ export class AgentContext {
       queryEmbedding = await this.embeddingService.embedText(query, 'RETRIEVAL_QUERY') || undefined;
     }
 
+    let results: KnowledgeBaseItem[] = [];
+
     // If vector search is available, rank by cosine similarity
     if (queryEmbedding && queryEmbedding.length > 0) {
       const scored = candidates
         .filter(c => c.embedding && c.embedding.length > 0)
         .map(c => ({
           item: c,
-          similarity: cosineSimilarity(queryEmbedding, c.embedding!)
+          similarity: cosineSimilarity(queryEmbedding!, c.embedding!)
         }))
         .sort((a, b) => b.similarity - a.similarity);
 
@@ -708,26 +719,71 @@ export class AgentContext {
       if (query && query.trim()) {
         const qLower = query.toLowerCase();
         const filtered = withoutEmbeddings.filter(c => c.content.toLowerCase().includes(qLower));
-        return [...scored.map(s => s.item), ...filtered].slice(0, limit);
+        results = [...scored.map(s => s.item), ...filtered];
+      } else {
+        results = [...scored.map(s => s.item), ...withoutEmbeddings];
+      }
+    } else {
+      // Fallback: substring match
+      if (query && query.trim()) {
+        const qLower = query.toLowerCase();
+        candidates = candidates.filter(c => c.content.toLowerCase().includes(qLower));
+      }
+      results = candidates;
+    }
+
+    let finalResults = results.slice(0, limit);
+
+    // GRAPH AUGMENTATION: Include 1-hop neighbors if requested
+    if (options.augmentWithGraph && finalResults.length > 0) {
+      const neighborIds = new Set<string>();
+      for (const item of finalResults) {
+        (item.edges || []).forEach(e => neighborIds.add(e.targetId));
+        (item.inboundEdges || []).forEach(e => neighborIds.add(e.targetId));
       }
       
-      return [...scored.map(s => s.item), ...withoutEmbeddings].slice(0, limit);
+      // Filter out IDs already in finalResults
+      const existingIds = new Set(finalResults.map(r => r.itemId));
+      const idsToFetch = Array.from(neighborIds).filter(id => !existingIds.has(id));
+
+      if (idsToFetch.length > 0) {
+        // Fetch neighbors (up to 20 to avoid bloating context too much)
+        const neighborNodes = await this.traverseGraph(finalResults[0]!.itemId, 1, { direction: 'both' });
+        for (const node of neighborNodes) {
+          if (!existingIds.has(node.itemId)) {
+             finalResults.push(node);
+             existingIds.add(node.itemId);
+             if (finalResults.length >= limit + 20) break; // Hard cap on augmentation
+          }
+        }
+      }
     }
 
-    // Fallback: substring match
-    if (query && query.trim()) {
-      const qLower = query.toLowerCase();
-      candidates = candidates.filter(c => c.content.toLowerCase().includes(qLower));
-    }
-
-    const finalResults = candidates.slice(0, limit);
     for (const res of finalResults) {
       if (!this.kbCache.has(res.itemId)) {
         this.kbCache.set(res.itemId, res);
       }
     }
 
-    return finalResults;
+    return finalResults.slice(0, limit + 20); // Return results + neighbors
+  }
+
+  /**
+   * Fetches the "Shared Rulebook" for the swarm from the workspace.
+   */
+  async getWorkspaceSharedMemory(): Promise<string[]> {
+    const wsDoc = await this.db.doc(this.workspace.workspacePath).get();
+    if (!wsDoc.exists) return [];
+    return (wsDoc.data() as any).sharedMemoryLayer || [];
+  }
+
+  /**
+   * Appends a global rule or guideline to the swarm-wide shared memory layer.
+   */
+  async appendSharedMemory(memory: string): Promise<void> {
+    await this.db.doc(this.workspace.workspacePath).update({
+      sharedMemoryLayer: admin.firestore.FieldValue.arrayUnion(memory)
+    });
   }
 
   /** 

@@ -29,7 +29,7 @@ export class ActionExecutor {
     options: ExecuteOptions = {}
   ): Promise<T> {
     const {
-      timeoutMs = 30000,
+      timeoutMs = 60000,
       maxRetries = 3,
       backoffMs = 500,
       concurrencyGroup = 'default'
