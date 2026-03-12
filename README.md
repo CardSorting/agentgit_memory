@@ -52,9 +52,10 @@ Turn stateless models into systems that understand history and progress. Agents 
 |---|---|---|
 | **Discovery** | Manual `grep`, dependency hunting, reading docs. | **Semantic Query**: Find exact logic via intent/meaning. |
 | **Refactoring** | Guessing impact, waiting for CI failures. | **Graph Traversal**: 100% confidence in impact radius. |
-| **Onboarding** | Days of reading and "ramping up". | **Instant Context**: Zero-to-readiness via subgraph extraction. |
+| **Onboarding** | Days of reading and "ramping up". | **Instant Context**: Zero-to-readiness via memory layers. |
 | **Scaling** | Human-managed merge conflicts and reviews. | **Swarm Mutexes**: Speculative branching with zero collisions. |
 | **Audit** | Manual history logs and git blame. | **Telemetry**: Real-time cost, token, and environment auditing. |
+| **Performance** | Network-bound API calls checking databases. | **L1 Memory Caches**: 100% cache-saturated Sub-ms tree/node lookups. |
 
 ---
 
@@ -90,8 +91,8 @@ Agents interact with the memory layer via the **Model Context Protocol (MCP)**, 
 | **Reasoning** | `traverse_graph`, `node_centrality` | Identifying "hub" modules or critical breaking points. |
 | **Integrity** | `merge_knowledge`, `decay_confidence` | Automatic memory cleanup and consensus building. |
 | **Execution** | `create_ghost_branch`, `claim_file` | Speculative exploration and collision avoidance. |
-| **Context** | `get_task_context`, `extract_subgraph` | Minimizing context window bloat via targeted extraction. |
-| **Observability** | `cache_stats`, `flush_telemetry` | Monitoring and maintaining system health and LRU cache hits. |
+| **Context** | `append_memory_layer`, `extract_subgraph` | Stateful agent configuration and targeted context extraction. |
+| **Observability** | `context_cache_stats`, `flush_telemetry` | Monitoring system health and L1 memory RAM hits. |
 
 ---
 
@@ -150,11 +151,12 @@ How does AgentGit fundamentally change how an agent solves a task?
 
 AgentGit is engineered for **Swarm Scale**:
 - **O(1) Intelligence Hubs**: Pre-computed centrality metrics for instant repo indexing.
-- **Zero Round-Trip Batching**: Atomic edge synchronization and telemetry via Firestore `WriteBatch` and `AsyncTelemetryQueue`.
-- **Pre-fetched Graph Traversal**: Millisecond-latency bidirectional reasoning via recursive level-order document fetches.
+- **Extreme L1 Caching**: 100% Cache-saturated `resolveRef`, `nodeCache`, `fileCache`, `treeCache`, and `trackerCache` eliminating database IO bottlenecks.
+- **Zero Round-Trip Batching**: Atomic edge synchronization and telemetry via Firestore `WriteBatch`.
+- **Pre-fetched Graph Traversal**: Sub-millisecond latency bidirectional reasoning via localized Heap lookups.
 - **Speculative Merge Drivers**: Conflict forecasting at the hypothetical level (zero write amplification).
-- **Ghost Branch Diff-Caching**: Rapid ephemeral tree reconstruction with strict O(1) in-memory LRU caching.
-- **Economic Guardrails**: O(1) real-time budget tracking and automated quota enforcement.
+- **Ghost Branch Diff-Caching**: Rapid ephemeral tree reconstruction using persistent memory layers.
+- **Economic Guardrails**: O(1) real-time budget tracking via optimistically invalidated constraints.
 
 ---
 

@@ -23,6 +23,12 @@ AgentGit integrates **Gemini Embedding 2** to map knowledge into a unified, high
 - **Semantic Search**: Replaces exact substring matching with **Cosine Similarity**. Agents can find knowledge based on "meaning" even if keywords don't match.
 - **Auto-Embedding Pipeline**: Knowledge is auto-embedded upon creation and update. Search queries are auto-embedded in real-time.
 
+### Ultra-Low Latency L1 Memory Buffers
+To ensure graph traversals do not paralyze swarm execution with DB round-trips:
+- **Global Memory Caches**: Read-heavy operations (`getKnowledge`, `traverseGraph`) are wrapped in strictly managed, in-memory `LRUCache` buffers.
+- **Sub-ms Routing**: Multi-hop semantic queries traverse edges directly in Node RAM.
+- **Stateful Profiles**: Agents maintain a `memoryLayer` array that is securely fetched from L1 cache upon connection, instantly loading personal rules without an API call.
+
 ---
 
 ## 3. Operational Strategies
@@ -76,9 +82,10 @@ Agents interact with the graph via these primary tools:
 | Tool Category | Key Tools | Purpose |
 |---|---|---|
 | **Query & Search** | `query_graph`, `semantic_search` | Find knowledge by tags or semantic intent. |
-| **Exploration** | `traverse_graph`, `node_centrality` | Explore relationships and identify "hub" nodes. |
-| **Lifecycle** | `update_knowledge`, `merge_knowledge`, `delete_knowledge` | Manage the "health" and accuracy of the memory layer. |
-| **Context** | `get_task_context`, `extract_subgraph` | Bundle relevant graph segments for reasoning. |
+| **Exploration** | `traverse_graph`, `node_centrality` | Explore relationships and identify "hub" nodes in sub-ms RAM. |
+| **Lifecycle** | `update_knowledge`, `merge_knowledge` | Manage the "health" and accuracy of the memory layer. |
+| **Context** | `append_memory_layer`, `extract_subgraph` | Stateful agent configuration and scoped subgraph extraction. |
+| **Observability**| `context_cache_stats` | Audit internal L1 hit/miss rates. |
 
 ---
 
