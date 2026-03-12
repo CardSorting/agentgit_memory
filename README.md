@@ -1,7 +1,7 @@
 # AgentGit
 
 <p align="center">
-  <img src="/Users/bozoegg/.gemini/antigravity/brain/54e7b4a0-2ccb-4e5f-a226-b53aebed2ae1/agentgit_hero_v2_1773320377716.png" width="600" alt="AgentGit Hero" />
+  <img src="/Users/bozoegg/Desktop/agentgit_memory/agentgit_swarm_memory_infographic_v2_premium_1773321615842.png" width="600" alt="AgentGit Hero" />
 </p>
 
 <p align="center">
@@ -17,8 +17,28 @@
 
 ---
 
-## 🏗 The Core Paradigm
-AgentGit is a next-generation version control and memory system designed specifically for **Large Language Model (LLM) agents**. Unlike human-centric Git, AgentGit treats code and knowledge as a structured, queryable **Knowledge Graph**, enabling advanced agentic strategies like conflict detection, impact analysis, and self-compaction.
+## ❓ Why AgentGit?
+
+Traditional version control (Git) was built for humans using terminals. **AgentGit is built for AI agents using APIs.** 
+
+In a world where agents perform thousands of micro-tasks per hour, the bottleneck isn't the code—it's the **Context**. AgentGit solves the "Context Tax" by transforming a flat repository into a high-fidelity **Knowledge Graph**.
+
+> [!TIP]
+> **Deep Dive**: Read our [Swarm Intelligence & Memory Model](file:///Users/bozoegg/Desktop/agentgit_memory/docs/swarm_intelligence.md) document for a technical breakdown of the architecture.
+
+<p align="center">
+  <img src="/Users/bozoegg/.gemini/antigravity/brain/54e7b4a0-2ccb-4e5f-a226-b53aebed2ae1/agentgit_swarm_memory_infographic_v2_premium_1773321615842.png" width="600" alt="Swarm Memory Infographic" />
+</p>
+
+### 🚀 Developer Impact: From Hours to Milliseconds
+
+| Activity | Traditional Workflow (Legacy) | AgentGit Workflow (Agent-Native) |
+|---|---|---|
+| **Discovery** | Manual `grep`, dependency hunting, reading docs. | **Semantic Query**: Find exact logic via intent/meaning. |
+| **Refactoring** | Guessing impact, waiting for CI failures. | **Graph Traversal**: 100% confidence in impact radius. |
+| **Onboarding** | Days of reading and "ramping up". | **Instant Context**: Zero-to-readiness via subgraph extraction. |
+| **Scaling** | Human-managed merge conflicts and reviews. | **Swarm Mutexes**: Speculative branching with zero collisions. |
+| **Audit** | Manual history logs and git blame. | **Telemetry**: Real-time cost, token, and environment auditing. |
 
 ---
 
@@ -27,30 +47,25 @@ AgentGit is a next-generation version control and memory system designed specifi
 ### 🧠 1. Graph-First Memory (Bidirectional Reasoning)
 Standard databases are uni-directional; AgentGit is a full **Graph Engine**. 
 - **The Strategy**: Every knowledge node maintains `inboundEdges`. This allows agents to perform **Impact Analysis** (what depends on this?) as easily as **Support Discovery** (what justifies this claim?).
-- **The Tactics**: Use `traverse_graph` to find conflict chains or dependency bottlenecks across multiple hops in the lineage.
+- **The Tactics**: Use `traverse_graph` to find conflict chains or dependency bottlenecks.
 
 ### 🌌 2. Multimodal Semantic Intelligence
-Powered by **Gemini Embedding 2**, AgentGit maps text, code, images, and documents into a unified, high-dimensional vector space.
-- **The Strategy**: Move beyond keyword matching to **Semantic Intent**. Agents find relevant historical context even if the technical terminology has shifted.
-- **The Tactics**: A headless auto-embedding pipeline in `AgentContext` ensures every write is instantly searchable via `semantic_search`.
+- **The Strategy**: Maps text, code, images, and documents into a unified, high-dimensional vector space via **Gemini Embedding 2**.
+- **The Tactics**: Headless auto-embedding pipeline in `AgentContext` ensures every write is instantly searchable via `semantic_search`.
 
 ### 🐝 3. Swarm Intelligence & Speculative Execution
-Designed for multi-agent collaboration where collisions and race conditions are inevitable.
 - **The Strategy**: **Speculative Branching** via "Ghost Branches" allows agents to test hypotheses in safe, ephemeral isolation.
-- **The Tactics**: **Swarm Mutexes** (Claim/Release) provide granular file locking to prevent parallel-write corruption.
-
-### 📈 4. Economic & Environmental Transparency
-Every agent action has a cost. AgentGit makes this cost a first-class citizen.
-- **The Strategy**: **Self-Auditing Memory**. By recording token usage and cost per commit, agents can optimize their own behavior for maximum return on investment.
-- **The Tactics**: `EnvironmentTracker` snapshots the LLM model ID and cost telemetry for every repository mutation.
+- **The Tactics**: **Swarm Mutexes** (Claim/Release) prevent parallel-write corruption during high-frequency parallel writes.
 
 ---
 
 ## 🛠 Strategic Toolset (MCP)
 
+Agents interact with the memory layer via the **Model Context Protocol (MCP)**, invoking strategies directly:
+
 | Category | Key Tools | Core Agentic Strategy |
 |---|---|---|
-| **Discovery** | `semantic_search`, `query_graph` | Finding "the needle" in massive histories via meaning. |
+| **Discovery** | `semantic_search`, `query_graph` | Finding "the needle" via meaning, not just keywords. |
 | **Reasoning** | `traverse_graph`, `node_centrality` | Identifying "hub" modules or critical breaking points. |
 | **Integrity** | `merge_knowledge`, `decay_confidence` | Automatic memory cleanup and consensus building. |
 | **Execution** | `create_ghost_branch`, `claim_file` | Speculative exploration and collision avoidance. |
@@ -78,33 +93,7 @@ graph TD
 
 ---
 
-## ⚡ Quick Start
-
-### 1. Installation
-```bash
-npm install agentgit
-```
-
-### 2. Implementation
-```typescript
-import { Connection, Workspace, AgentContext, EmbeddingService } from 'agentgit';
-
-// Initialize with Gemini/Vertex AI Support
-const embedding = new EmbeddingService();
-const ctx = new AgentContext(ws, embedding);
-
-// Perform Strategic Traversal
-const impact = await ctx.traverseGraph("auth-v1", { 
-  direction: 'inbound',
-  edgeTypes: ['depends_on']
-});
-```
-
----
-
 ## 🎨 Practical Implementation Recipes
-
-How do you *actually* use AgentGit's graph intelligence in a real-world swarm? Here are the most powerful patterns:
 
 ### 🧩 1. The "Impact Discovery" Pattern
 Before an agent touches a core module, it performs an **Inbound Traversal** to find all downstream consumers.
@@ -123,9 +112,21 @@ A new agent joining a project queries for high-centrality "Hub" nodes to build i
 
 ---
 
+## 🧬 A Day in the Life of an Agent
+
+How does AgentGit fundamentally change how an agent solves a task?
+
+1.  **Onboarding**: The agent is assigned a bug in `auth.ts`. It calls `agentgit_node_centrality` to find the most important service nodes and `agentgit_semantic_search` to find similar past bugs.
+2.  **Hypothesis**: The agent creates a **Ghost Branch** (`fix-auth-ghost`) to experiment without bloat.
+3.  **Impact Analysis**: Before modifying a shared helper, it calls `agentgit_traverse_graph` (Inbound) to find all 12 dependent modules that might break.
+4.  **Safe Editing**: It calls `agentgit_claim_file` on `auth.ts` to ensure no other agent in the swarm interferes during the refactor.
+5.  **Audit**: After committing, the agent checks its own **Telemetry** to ensure the token usage was within the task's budget.
+
+---
+
 ## ✅ Reliability & Scale
 - **Backend**: Native Google Cloud Firestore integration.
-- **Vector Search**: Zero-dependency, pure TypeScript cosine similarity for local-first reliability.
+- **Vector Search**: Zero-dependency, pure TypeScript cosine similarity.
 - **Verification**: 30+ automated checks covering BFS/DFS traversal, vector ranking, and edge bidirectional consistency.
 
 <div align="center">
