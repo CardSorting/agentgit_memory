@@ -1,10 +1,6 @@
 # AgentGit
 
 <p align="center">
-  <img src="/Users/bozoegg/Desktop/agentgit_memory/agentgit_swarm_memory_infographic_v2_premium_1773321615842.png" width="600" alt="AgentGit Hero" />
-</p>
-
-<p align="center">
   <b>The Strategic Memory Layer for Agentic Swarms</b><br>
   <i>Native Firestore • Gemini Multimodal Vectors • Bidirectional Graph Intelligence</i>
 </p>
@@ -25,10 +21,6 @@ In a world where agents perform thousands of micro-tasks per hour, the bottlenec
 
 > [!TIP]
 > **Deep Dive**: Read our [Swarm Intelligence & Memory Model](file:///Users/bozoegg/Desktop/agentgit_memory/docs/swarm_intelligence.md) document for a technical breakdown of the architecture.
-
-<p align="center">
-  <img src="/Users/bozoegg/.gemini/antigravity/brain/54e7b4a0-2ccb-4e5f-a226-b53aebed2ae1/agentgit_swarm_memory_infographic_v2_premium_1773321615842.png" width="600" alt="Swarm Memory Infographic" />
-</p>
 
 ### 🚀 Developer Impact: From Hours to Milliseconds
 
