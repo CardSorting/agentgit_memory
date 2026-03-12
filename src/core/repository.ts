@@ -1,5 +1,5 @@
 import { Connection } from './connection.js';
-import { AgentGitError } from './errors.js';
+import { AgentGitError, PathSanitizer } from './errors.js';
 import { FileTree } from './file-tree.js';
 import type { FileEntry } from './file-tree.js';
 import { executor } from './executor.js';
@@ -176,6 +176,7 @@ export class Repository {
       timestamp: admin.firestore.Timestamp.now(), operation
     };
     await logRef.set(entry);
+    console.log(`[AgentGit][RefLog] ${operation.toUpperCase()} on '${ref}': ${message} (${newHead.substring(0, 7)})`);
   }
 
   // ─── Ref Resolution ───
@@ -412,6 +413,7 @@ export class Repository {
       
       // Resolve full tree if this is a diff or hierarchical node
       if (!node.tree || node.metadata?.isHierarchical) {
+        console.log(`[AgentGit][Repo] Resolving tree for node ${nodeId.substring(0,7)} (${node.metadata?.isHierarchical ? 'Merkle' : 'Flat'})`);
         node.tree = await this.resolveTree(node);
       }
       return node;
@@ -543,7 +545,9 @@ export class Repository {
 
   private async flattenTree(hash: string, prefix: string, result: Record<string, string>): Promise<void> {
     const entries = await this.getTree(hash);
-    for (const [name, entry] of Object.entries(entries)) {
+    
+    // Parallelize subtree traversals
+    await Promise.all(Object.entries(entries).map(async ([name, entry]) => {
       const key = prefix ? `${prefix}/${name}` : name;
       if (entry.type === 'blob') {
         result[key] = entry.hash;
@@ -552,7 +556,7 @@ export class Repository {
       } else if (entry.type === 'subrepo') {
         result[key] = `REPO:${entry.hash}`;
       }
-    }
+    }));
   }
 
   // ─── Tag ───
@@ -768,6 +772,7 @@ export class Repository {
     const allNames = new Set([...Object.keys(baseEntries), ...Object.keys(sourceEntries), ...Object.keys(targetEntries)]);
     const mergedEntries: Record<string, TreeEntry> = {};
     let allConflicts: string[] = [];
+    const subTreePromises: Promise<void>[] = [];
 
     for (const name of allNames) {
       const b = baseEntries[name];
@@ -790,9 +795,11 @@ export class Repository {
       // Conflict candidate: Both changed and are different
       if (s?.type === 'tree' && t?.type === 'tree') {
         // Recursively merge sub-trees
-        const subResult = await this.mergeTrees(transaction, b?.hash || null, s.hash, t.hash);
-        mergedEntries[name] = { type: 'tree', hash: subResult.hash };
-        allConflicts = allConflicts.concat(subResult.conflicts.map(c => `${name}/${c}`));
+        const promise = this.mergeTrees(transaction, b?.hash || null, s.hash, t.hash);
+        subTreePromises.push(promise.then(res => {
+          mergedEntries[name] = { type: 'tree', hash: res.hash };
+          allConflicts = allConflicts.concat(res.conflicts.map(c => `${name}/${c}`));
+        }));
       } else {
         // Blob vs Blob, Tree vs Blob, etc. -> Conflict
         allConflicts.push(name);
@@ -801,6 +808,7 @@ export class Repository {
       }
     }
 
+    await Promise.all(subTreePromises);
     const newHash = await this.writeTree(transaction, mergedEntries);
     return { hash: newHash, conflicts: allConflicts };
   }

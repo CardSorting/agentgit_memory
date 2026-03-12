@@ -886,4 +886,14 @@ export class AgentContext {
     if (!doc.exists) throw new AgentGitError(`Task ${taskId} not found`, 'FILE_NOT_FOUND');
     return doc.data() as TaskItem;
   }
+
+  async listRecentTasks(limit: number = 20): Promise<TaskItem[]> {
+    const snap = await this.tasksCol.orderBy('createdAt', 'desc').limit(limit).get();
+    return snap.docs.map(doc => doc.data() as TaskItem);
+  }
+
+  async listAllKnowledge(limit: number = 100): Promise<KnowledgeBaseItem[]> {
+    const snap = await this.kbCol.orderBy('createdAt', 'desc').limit(limit).get();
+    return snap.docs.map(doc => doc.data() as KnowledgeBaseItem);
+  }
 }

@@ -1,4 +1,4 @@
-import { AgentGitError } from './errors.js';
+import { AgentGitError, PathSanitizer } from './errors.js';
 import type { Repository, MemoryNode, TreeEntry, TreeSnapshot } from './repository.js';
 import admin from 'firebase-admin';
 import * as crypto from 'node:crypto';
@@ -50,8 +50,7 @@ export class FileTree {
   }
 
   private normalizePath(path: string): string {
-    // Strip leading slash, collapse double slashes
-    return path.replace(/^\/+/, '').replace(/\/\/+/g, '/');
+    return PathSanitizer.validate(path);
   }
 
   /**

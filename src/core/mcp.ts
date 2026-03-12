@@ -1,9 +1,11 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import type { Repository } from './repository.js';
-import type { AgentContext, TraversalFilter } from './agent-context.js';
+import { Repository } from './repository.js';
+import { AgentContext } from './agent-context.js';
+import type { TraversalFilter } from './agent-context.js';
 import { EnvironmentTracker, telemetryQueue } from './tracker.js';
+import { executor } from './executor.js';
 
 export class AgentGitMCP {
   private server: McpServer;
@@ -20,6 +22,24 @@ export class AgentGitMCP {
     this.registerTools();
   }
 
+  private async executeTool<T>(name: string, op: () => Promise<T>): Promise<{ content: { type: 'text', text: string }[], isError?: boolean }> {
+    try {
+      const result = await executor.execute(`mcp:${name}`, op);
+      const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+      return { content: [{ type: 'text', text }] };
+    } catch (e: any) {
+      let advice = '';
+      if (e.code === 'MERGE_CONFLICT') advice = '\nTIP: Use `agentgit_list_files` to inspect conflicts and resolve manually.';
+      if (e.code === 'FILE_LOCKED') advice = '\nTIP: Wait for the lock to expire or ask the owning agent to release it.';
+      if (e.code === 'BUDGET_EXCEEDED') advice = '\nTIP: This task is too expensive. Consider breaking it into smaller sub-tasks.';
+      
+      return { 
+        content: [{ type: 'text', text: `[AgentGit][${name}] Error: ${e.message}${advice}` }], 
+        isError: true 
+      };
+    }
+  }
+
   private registerTools() {
     this.server.tool(
       'agentgit_list_files',
@@ -29,13 +49,10 @@ export class AgentGitMCP {
         prefix: z.string().optional().describe('Optional path prefix to filter files')
       },
       async (args) => {
-        try {
+        return this.executeTool('list_files', async () => {
           const files = await this.repo.files().listFiles(args.branch, args.prefix);
-          const formatted = files.map(f => `${f.path} (${(f.size / 1024).toFixed(1)}kb)`).join('\n');
-          return { content: [{ type: 'text', text: formatted || 'No files found.' }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return files.map(f => `${f.path} (${(f.size / 1024).toFixed(1)}kb)`).join('\n') || 'No files found.';
+        });
       }
     );
 
@@ -47,12 +64,10 @@ export class AgentGitMCP {
         path: z.string().describe('Path to the file')
       },
       async (args) => {
-        try {
+        return this.executeTool('read_file', async () => {
           const file = await this.repo.files().readFile(args.branch, args.path);
-          return { content: [{ type: 'text', text: file.content }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return file.content;
+        });
       }
     );
 
@@ -67,16 +82,14 @@ export class AgentGitMCP {
         decisionIds: z.string().optional().describe('Comma-separated Knowledge Base Decision IDs to link to this commit')
       },
       async (args) => {
-        try {
+        return this.executeTool('write_file', async () => {
           const decisionIds = args.decisionIds ? args.decisionIds.split(',').map(id => id.trim()) : undefined;
           const commitId = await this.repo.files().writeFile(args.branch, args.path, args.content, 'AgentGitMCP', { 
             message: args.message,
             decisionIds
           });
-          return { content: [{ type: 'text', text: `Successfully wrote file and created commit ${commitId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully wrote file and created commit ${commitId}`;
+        });
       }
     );
 
@@ -88,12 +101,10 @@ export class AgentGitMCP {
         path: z.string().describe('Path to the file to delete')
       },
       async (args) => {
-        try {
+        return this.executeTool('delete_file', async () => {
           const commitId = await this.repo.files().deleteFile(args.branch, args.path, 'AgentGitMCP');
-          return { content: [{ type: 'text', text: `Successfully deleted file and created commit ${commitId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully deleted file and created commit ${commitId}`;
+        });
       }
     );
 
@@ -104,16 +115,12 @@ export class AgentGitMCP {
         branch: z.string().describe('Branch name')
       },
       async (args) => {
-        try {
+        return this.executeTool('checkout', async () => {
           const logs = await this.repo.log(args.branch, { limit: 1 });
-          if (logs.length === 0) {
-            return { content: [{ type: 'text', text: `Branch empty or not found.` }] };
-          }
+          if (logs.length === 0) return `Branch empty or not found.`;
           const latest = logs[0]!;
-          return { content: [{ type: 'text', text: `Currently at commit ${latest.id} by ${latest.author || 'System'}\nMessage: ${latest.message || 'No message'}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Currently at commit ${latest.id} by ${latest.author || 'System'}\nMessage: ${latest.message || 'No message'}`;
+        });
       }
     );
 
@@ -125,12 +132,9 @@ export class AgentGitMCP {
         refB: z.string().describe('Second ref to compare')
       },
       async (args) => {
-        try {
-          const diff = await this.repo.diff(args.refA, args.refB);
-          return { content: [{ type: 'text', text: JSON.stringify(diff, null, 2) }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+        return this.executeTool('diff', async () => {
+          return await this.repo.diff(args.refA, args.refB);
+        });
       }
     );
 
@@ -144,17 +148,14 @@ export class AgentGitMCP {
         messageRegex: z.string().optional().describe('Filter by commit message regex'),
       },
       async (args) => {
-        try {
+        return this.executeTool('history', async () => {
           const options: any = { limit: args.limit };
           if (args.author) options.author = args.author;
           if (args.messageRegex) options.messageRegex = args.messageRegex;
 
           const history = await this.repo.log(args.branch, options);
-          const formatted = history.map(h => `[${h.id.substring(0, 7)}] ${h.author}: ${h.message} (${h.timestamp.toDate().toISOString()})`).join('\n');
-          return { content: [{ type: 'text', text: formatted || 'No history found matching criteria.' }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return history.map(h => `[${h.id.substring(0, 7)}] ${h.author}: ${h.message} (${h.timestamp.toDate().toISOString()})`).join('\n') || 'No history found matching criteria.';
+        });
       }
     );
 
@@ -165,12 +166,9 @@ export class AgentGitMCP {
         branch: z.string().describe('Branch name')
       },
       async (args) => {
-        try {
-          const status = await this.repo.status(args.branch);
-          return { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+        return this.executeTool('status', async () => {
+          return await this.repo.status(args.branch);
+        });
       }
     );
 
@@ -183,12 +181,9 @@ export class AgentGitMCP {
         author: z.string().describe('Author name for replayed commits')
       },
       async (args) => {
-        try {
-          const newHead = await this.repo.rebase(args.branch, args.onto, args.author);
-          return { content: [{ type: 'text', text: `Successfully rebased. New head: ${newHead}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}. You might need to resolve conflicts manually.` }], isError: true };
-        }
+        return this.executeTool('rebase', async () => {
+          return await this.repo.rebase(args.branch, args.onto, args.author);
+        });
       }
     );
 
@@ -200,12 +195,10 @@ export class AgentGitMCP {
         label: z.string().optional().describe('Optional label for the stash')
       },
       async (args) => {
-        try {
+        return this.executeTool('stash', async () => {
           const stashId = await this.repo.stash(args.branch, args.label);
-          return { content: [{ type: 'text', text: `Successfully stashed state. Stash ID: ${stashId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully stashed state. Stash ID: ${stashId}`;
+        });
       }
     );
 
@@ -218,15 +211,13 @@ export class AgentGitMCP {
         targetFile: z.string().describe('File path to check for changes')
       },
       async (args) => {
-        try {
+        return this.executeTool('bisect', async () => {
           const result = await this.repo.bisect(args.badRef, args.goodRef, async (node) => {
             const tree = node.tree || node.data?.tree || {};
             return !!tree[args.targetFile];
           });
-          return { content: [{ type: 'text', text: `Bisect complete. First "bad" node found: ${result.id} (${result.message})` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Bisect complete. First "bad" node found: ${result.id} (${result.message})`;
+        });
       }
     );
 
@@ -239,19 +230,10 @@ export class AgentGitMCP {
         author: z.string().describe('Author name for the merge commit')
       },
       async (args) => {
-        try {
+        return this.executeTool('merge', async () => {
           const resultId = await this.repo.merge(args.source, args.target, args.author);
-          return { content: [{ type: 'text', text: resultId ? `Successfully merged. New commit: ${resultId}` : 'Already up to date.' }] };
-        } catch (e: any) {
-          // If the error contains a 'conflicts' payload, return it formatted for the agent
-          if (e.code === 'MERGE_CONFLICT' && e.conflicts) {
-            return { 
-              content: [{ type: 'text', text: `MERGE CONFLICT:\n${e.conflicts.join('\n')}\nPlease resolve these files manually and then commit.` }], 
-              isError: true 
-            };
-          }
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return resultId ? `Successfully merged. New commit: ${resultId}` : 'Already up to date.';
+        });
       }
     );
 
@@ -264,12 +246,10 @@ export class AgentGitMCP {
         author: z.string().describe('Author name for the new commit')
       },
       async (args) => {
-        try {
+        return this.executeTool('cherry_pick', async () => {
           const resultId = await this.repo.cherryPick(args.nodeId, args.target, args.author);
-          return { content: [{ type: 'text', text: `Successfully cherry-picked into ${resultId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully cherry-picked into ${resultId}`;
+        });
       }
     );
 
@@ -283,14 +263,12 @@ export class AgentGitMCP {
         author: z.string().describe('Author name')
       },
       async (args) => {
-        try {
+        return this.executeTool('compress_history', async () => {
           let parsedData = {};
           try { parsedData = JSON.parse(args.summaryData); } catch (e) { parsedData = { text: args.summaryData }; }
           const commitId = await this.repo.summarize(args.branch, parsedData, args.author, args.message);
-          return { content: [{ type: 'text', text: `Successfully compacted history into summary node ${commitId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully compacted history into summary node ${commitId}`;
+        });
       }
     );
 
@@ -302,12 +280,10 @@ export class AgentGitMCP {
         scratchpadName: z.string().describe('Name for the new scratchpad branch')
       },
       async (args) => {
-        try {
+        return this.executeTool('create_scratchpad', async () => {
           await this.repo.createBranch(args.scratchpadName, args.baseRef);
-          return { content: [{ type: 'text', text: `Created isolated scratchpad branch '${args.scratchpadName}' from '${args.baseRef}'` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Created isolated scratchpad branch '${args.scratchpadName}' from '${args.baseRef}'`;
+        });
       }
     );
 
@@ -319,13 +295,10 @@ export class AgentGitMCP {
         path: z.string().describe('Target file path')
       },
       async (args) => {
-        try {
+        return this.executeTool('context_graph', async () => {
           const graph = await this.repo.getContextGraph(args.branch, args.path);
-          const formatted = graph.map(g => `${g.path} (co-modified ${g.weight} times)`).join('\n');
-          return { content: [{ type: 'text', text: formatted || 'No structural correlations found.' }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return graph.map(g => `${g.path} (co-modified ${g.weight} times)`).join('\n') || 'No structural correlations found.';
+        });
       }
     );
 
@@ -338,14 +311,12 @@ export class AgentGitMCP {
         author: z.string().describe('Author initiating the rollback')
       },
       async (args) => {
-        try {
+        return this.executeTool('time_travel', async () => {
           const date = new Date(args.timestamp);
           if (isNaN(date.getTime())) throw new Error('Invalid ISO timestamp');
           const recoveryId = await this.repo.timeTravel(args.branch, date, args.author);
-          return { content: [{ type: 'text', text: `Time travel successful. Branch rolled back to node: ${recoveryId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Time travel successful. Branch rolled back to node: ${recoveryId}`;
+        });
       }
     );
 
@@ -357,12 +328,10 @@ export class AgentGitMCP {
         path: z.string().describe('File path')
       },
       async (args) => {
-        try {
+        return this.executeTool('blame', async () => {
           const blameInfo = await this.repo.blame(args.branch, args.path);
-          return { content: [{ type: 'text', text: `Last modified by: ${blameInfo.lastAuthor}\nCommit: ${blameInfo.lastNodeId}\nMessage: ${blameInfo.lastMessage}\nTime: ${blameInfo.lastTimestamp.toDate().toISOString()}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Last modified by: ${blameInfo.lastAuthor}\nCommit: ${blameInfo.lastNodeId}\nMessage: ${blameInfo.lastMessage}\nTime: ${blameInfo.lastTimestamp.toDate().toISOString()}`;
+        });
       }
     );
 
@@ -375,12 +344,10 @@ export class AgentGitMCP {
         author: z.string().describe('Author executing the revert')
       },
       async (args) => {
-        try {
+        return this.executeTool('revert', async () => {
           const commitId = await this.repo.revert(args.branch, args.nodeId, args.author);
-          return { content: [{ type: 'text', text: `Successfully reverted ${args.nodeId}. Revert commit: ${commitId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully reverted ${args.nodeId}. Revert commit: ${commitId}`;
+        });
       }
     );
 
@@ -393,12 +360,10 @@ export class AgentGitMCP {
         author: z.string().describe('Agent ID claiming the file')
       },
       async (args) => {
-        try {
+        return this.executeTool('claim_file', async () => {
           await this.repo.files().claimFile(args.branch, args.path, args.author);
-          return { content: [{ type: 'text', text: `Successfully claimed ${args.path} on ${args.branch} for ${args.author}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully claimed ${args.path} on ${args.branch} for ${args.author}`;
+        });
       }
     );
 
@@ -411,12 +376,10 @@ export class AgentGitMCP {
         author: z.string().describe('Agent ID releasing the file')
       },
       async (args) => {
-        try {
+        return this.executeTool('release_file', async () => {
           await this.repo.files().releaseFile(args.branch, args.path, args.author);
-          return { content: [{ type: 'text', text: `Successfully released claim on ${args.path} for ${args.author}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully released claim on ${args.path} for ${args.author}`;
+        });
       }
     );
 
@@ -428,12 +391,10 @@ export class AgentGitMCP {
         headRef: z.string().describe('The ending reference or branch (e.g., feature-branch)')
       },
       async (args) => {
-        try {
+        return this.executeTool('generate_changelog', async () => {
           const changelog = await this.repo.generateChangelog(args.baseRef, args.headRef);
-          return { content: [{ type: 'text', text: changelog }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return changelog;
+        });
       }
     );
 
@@ -446,12 +407,10 @@ export class AgentGitMCP {
         author: z.string().describe('Agent triggering the recovery')
       },
       async (args) => {
-        try {
+        return this.executeTool('recover_dropped_file', async () => {
           const commitId = await this.repo.recoverFile(args.branch, args.path, args.author);
-          return { content: [{ type: 'text', text: `Successfully recovered ${args.path} in new commit ${commitId}` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return `Successfully recovered ${args.path} in new commit ${commitId}`;
+        });
       }
     );
 
@@ -463,13 +422,11 @@ export class AgentGitMCP {
         limit: z.number().optional().default(10).describe('Max number of files to return')
       },
       async (args) => {
-        try {
+        return this.executeTool('detect_chokepoints', async () => {
           const chokepoints = await this.repo.detectChokepoints(args.branch, args.limit);
           const formatted = chokepoints.map(c => `${c.path} (Score: ${c.score} | Churn: ${c.churn} | Authors: ${c.authors})`).join('\n');
-          return { content: [{ type: 'text', text: formatted || 'No significant choke points found.' }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return formatted || 'No significant choke points found.';
+        });
       }
     );
 
@@ -482,13 +439,11 @@ export class AgentGitMCP {
         maxDepth: z.number().optional().default(2).describe('Depth of recursive analysis (e.g. 2)')
       },
       async (args) => {
-        try {
+        return this.executeTool('blast_radius', async () => {
           const blastRadius = await this.repo.calculateBlastRadius(args.branch, args.path, args.maxDepth);
           const formatted = blastRadius.map(b => `${b.path} (Depth: ${b.depth})`).join('\n');
-          return { content: [{ type: 'text', text: formatted || 'No measurable blast radius dependencies found.' }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          return formatted || 'No measurable blast radius dependencies found.';
+        });
       }
     );
 
@@ -500,12 +455,21 @@ export class AgentGitMCP {
         ghostName: z.string().describe('Name for the new ghost branch')
       },
       async (args) => {
-        try {
+        return this.executeTool('create_ghost_branch', async () => {
           await this.repo.createBranch(args.ghostName, args.baseRef, { isEphemeral: true });
-          return { content: [{ type: 'text', text: `Created ghost branch '${args.ghostName}'. It will self-destruct in 60 minutes.` }] };
-        } catch (e: any) {
-          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-        }
+          
+          // Self-destruction logic: branches are ephemeral and delete after 60 mins
+          setTimeout(async () => {
+            try {
+              console.log(`[AgentGit][Lifecycle] Self-destructing ghost branch: ${args.ghostName}`);
+              await this.repo.deleteBranch(args.ghostName);
+            } catch (err) {
+              // Silently fail if already deleted
+            }
+          }, 60 * 60 * 1000);
+
+          return `Created ghost branch '${args.ghostName}'. It will self-destruct in 60 minutes.`;
+        });
       }
     );
 
@@ -521,7 +485,7 @@ export class AgentGitMCP {
           edgesJson: z.string().optional().describe('JSON string of array of GraphEdge objects: [{ targetId, type, weight }]')
         },
         async (args) => {
-          try {
+          return this.executeTool('add_knowledge', async () => {
             const tagsArray = args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : [];
             let edgesArray = [];
             if (args.edgesJson) {
@@ -531,10 +495,8 @@ export class AgentGitMCP {
               tags: tagsArray,
               edges: edgesArray
             });
-            return { content: [{ type: 'text', text: `Successfully added knowledge graph node: ${newId}` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Successfully added knowledge graph node: ${newId}`;
+          });
         }
       );
 
@@ -549,18 +511,11 @@ export class AgentGitMCP {
           augmentWithGraph: z.boolean().optional().default(false).describe('If true, perform 1-hop traversal from top results to include neighboring context')
         },
         async (args) => {
-          try {
-            const tagsArray = args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined;
-            let queryEmbedding: number[] | undefined;
-            if (args.queryEmbeddingJson) {
-              queryEmbedding = JSON.parse(args.queryEmbeddingJson);
-            }
-            const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit, queryEmbedding, { augmentWithGraph: args.augmentWithGraph });
-            const formatted = results.map((r: any) => `[${r.itemId}] (${r.type}) conf:${r.confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\n${r.content}`).join('\n\n');
-            return { content: [{ type: 'text', text: formatted || 'No knowledge graph nodes found matching criteria.' }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+          return this.executeTool('kb_search', async () => {
+            const results = await this.agentContext!.searchKnowledge(args.query, args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined, args.limit, args.queryEmbeddingJson ? JSON.parse(args.queryEmbeddingJson) : undefined, { augmentWithGraph: args.augmentWithGraph });
+            const formatted = results.map((r: any) => `[Node: ${r.itemId}] ${r.content}\nMetadata: ${JSON.stringify({ type: r.type, confidence: r.confidence, tags: r.tags, edges: r.edges, inboundEdges: r.inboundEdges })}`).join('\n---\n');
+            return formatted || 'No knowledge nodes found for this query.';
+          });
         }
       );
 
@@ -575,7 +530,7 @@ export class AgentGitMCP {
           minWeight: z.number().optional().describe('Minimum edge weight threshold (0.0–1.0)')
         },
         async (args) => {
-          try {
+          return this.executeTool('kb_query', async () => {
             const filter: TraversalFilter = { direction: args.direction as any };
             if (args.edgeTypes) {
               filter.edgeTypes = args.edgeTypes.split(',').map(t => t.trim()) as any[];
@@ -584,11 +539,8 @@ export class AgentGitMCP {
               filter.minWeight = args.minWeight;
             }
             const results = await this.agentContext!.traverseGraph(args.kbId, args.maxDepth, filter);
-            const formatted = results.map((r: any) => `[${r.itemId}] (${r.type}) conf:${r.confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\nOutbound: ${JSON.stringify(r.edges)}\nInbound: ${JSON.stringify(r.inboundEdges || [])}\n${r.content}`).join('\n\n');
-            return { content: [{ type: 'text', text: formatted || 'No connected edge nodes found.' }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return JSON.stringify(results, null, 2);
+          });
         }
       );
 
@@ -599,12 +551,10 @@ export class AgentGitMCP {
           agentId: z.string().describe('Agent Identity ID')
         },
         async (args) => {
-          try {
+          return this.executeTool('get_agent_bundle', async () => {
             const bundle = await this.agentContext!.getAgentBundle(args.agentId);
-            return { content: [{ type: 'text', text: JSON.stringify(bundle, null, 2) }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return JSON.stringify(bundle, null, 2);
+          });
         }
       );
 
@@ -616,12 +566,10 @@ export class AgentGitMCP {
           memory: z.string().describe('The context or directive string to remember')
         },
         async (args) => {
-          try {
+          return this.executeTool('append_memory_layer', async () => {
             await this.agentContext!.appendMemoryLayer(args.agentId, args.memory);
-            return { content: [{ type: 'text', text: `Successfully appended memory to ${args.agentId}'s memory layer.` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Successfully appended memory to ${args.agentId}'s memory layer.`;
+          });
         }
       );
 
@@ -632,12 +580,10 @@ export class AgentGitMCP {
           memory: z.string().describe('The context or directive string to share with the entire swarm')
         },
         async (args) => {
-          try {
+          return this.executeTool('append_shared_memory', async () => {
             await this.agentContext!.appendSharedMemory(args.memory);
-            return { content: [{ type: 'text', text: `Successfully appended memory to the swarm-wide shared rulebook.` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Successfully appended memory to the swarm-wide shared rulebook.`;
+          });
         }
       );
 
@@ -652,13 +598,11 @@ export class AgentGitMCP {
           linkedKnowledgeIds: z.string().optional().describe('Comma-separated Knowledge IDs relevant to this task')
         },
         async (args) => {
-          try {
+          return this.executeTool('spawn_task', async () => {
             const kbIds = args.linkedKnowledgeIds ? args.linkedKnowledgeIds.split(',').map(id => id.trim()) : [];
             await this.agentContext!.spawnTask(args.taskId, args.agentId, args.description, args.complexity, kbIds);
-            return { content: [{ type: 'text', text: `Task '${args.taskId}' spawned successfully with complexity ${args.complexity}.` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Task '${args.taskId}' spawned successfully with complexity ${args.complexity}.`;
+          });
         }
       );
 
@@ -669,12 +613,10 @@ export class AgentGitMCP {
           taskId: z.string().describe('The ID of the task to resolve context for')
         },
         async (args) => {
-          try {
+          return this.executeTool('get_task_context', async () => {
             const context = await this.agentContext!.getTaskContext(args.taskId);
-            return { content: [{ type: 'text', text: JSON.stringify(context, null, 2) }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return JSON.stringify(context, null, 2);
+          });
         }
       );
 
@@ -691,17 +633,15 @@ export class AgentGitMCP {
           confidence: z.number().optional().describe('New confidence score (0.0–1.0)')
         },
         async (args) => {
-          try {
+          return this.executeTool('update_knowledge', async () => {
             const patch: any = {};
             if (args.content !== undefined) patch.content = args.content;
             if (args.tags !== undefined) patch.tags = args.tags.split(',').map(t => t.trim()).filter(Boolean);
             if (args.edgesJson !== undefined) patch.edges = JSON.parse(args.edgesJson);
             if (args.confidence !== undefined) patch.confidence = args.confidence;
             await this.agentContext!.updateKnowledge(args.kbId, patch);
-            return { content: [{ type: 'text', text: `Successfully updated knowledge node: ${args.kbId}` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Successfully updated knowledge node: ${args.kbId}`;
+          });
         }
       );
 
@@ -712,12 +652,10 @@ export class AgentGitMCP {
           kbId: z.string().describe('The Knowledge Base item ID to delete')
         },
         async (args) => {
-          try {
+          return this.executeTool('kb_register', async () => {
             await this.agentContext!.deleteKnowledge(args.kbId);
-            return { content: [{ type: 'text', text: `Successfully deleted knowledge node: ${args.kbId}` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Successfully deleted knowledge node: ${args.kbId}`;
+          });
         }
       );
 
@@ -729,12 +667,10 @@ export class AgentGitMCP {
           targetId: z.string().describe('The knowledge node to merge into (will be preserved and enriched)')
         },
         async (args) => {
-          try {
+          return this.executeTool('kb_link', async () => {
             await this.agentContext!.mergeKnowledge(args.sourceId, args.targetId);
-            return { content: [{ type: 'text', text: `Successfully merged ${args.sourceId} into ${args.targetId}. Source deleted.` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Successfully merged ${args.sourceId} into ${args.targetId}. Source deleted.`;
+          });
         }
       );
 
@@ -747,12 +683,10 @@ export class AgentGitMCP {
           kbId: z.string().describe('The Knowledge Base item ID')
         },
         async (args) => {
-          try {
+          return this.executeTool('node_centrality', async () => {
             const result = await this.agentContext!.getNodeCentrality(args.kbId);
-            return { content: [{ type: 'text', text: `Node: ${result.kbId}\nInbound Edges: ${result.inbound}\nOutbound Edges: ${result.outbound}\nTotal Degree Centrality: ${result.totalDegree}` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Node: ${result.kbId}\nInbound Edges: ${result.inbound}\nOutbound Edges: ${result.outbound}\nTotal Degree Centrality: ${result.totalDegree}`;
+          });
         }
       );
 
@@ -766,16 +700,14 @@ export class AgentGitMCP {
           edgeTypes: z.string().optional().describe('Comma-separated edge types to follow')
         },
         async (args) => {
-          try {
+          return this.executeTool('extract_subgraph', async () => {
             const filter: TraversalFilter = { direction: args.direction as any };
             if (args.edgeTypes) {
               filter.edgeTypes = args.edgeTypes.split(',').map(t => t.trim()) as any[];
             }
             const subgraph = await this.agentContext!.extractSubgraph(args.rootId, args.maxDepth, filter);
-            return { content: [{ type: 'text', text: JSON.stringify(subgraph, null, 2) }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return JSON.stringify(subgraph, null, 2);
+          });
         }
       );
 
@@ -789,14 +721,12 @@ export class AgentGitMCP {
           olderThanIso: z.string().describe('ISO 8601 timestamp. Only nodes created before this date are affected.')
         },
         async (args) => {
-          try {
+          return this.executeTool('decay_confidence', async () => {
             const olderThan = new Date(args.olderThanIso);
             if (isNaN(olderThan.getTime())) throw new Error('Invalid ISO timestamp');
             const result = await this.agentContext!.decayConfidence(args.factor, olderThan);
-            return { content: [{ type: 'text', text: `Confidence decay applied. ${result.decayedCount} nodes affected.` }] };
-          } catch (e: any) {
-            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
-          }
+            return `Confidence decay applied. ${result.decayedCount} nodes affected.`;
+          });
         }
       );
 

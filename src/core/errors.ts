@@ -41,3 +41,31 @@ export class AgentGitError extends Error {
     this.name = 'AgentGitError';
   }
 }
+
+/**
+ * PathSanitizer ensures all repository paths are valid, normalized, and safe from traversal.
+ */
+export class PathSanitizer {
+  static normalize(path: string): string {
+    if (!path) return '';
+    // 1. Strip leading/trailing slashes
+    // 2. Collapse double slashes
+    // 3. Prevent ../ or ./ segments
+    let clean = path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\/\/+/g, '/');
+    if (clean === '.' || clean === '..') return '';
+    return clean;
+  }
+
+  static validate(path: string): string {
+    const normalized = this.normalize(path);
+    if (!normalized) throw new AgentGitError('Invalid or empty path', 'INVALID_PATH');
+    
+    // Check for malicious segments
+    const parts = normalized.split('/');
+    if (parts.some(p => p === '..' || p === '.')) {
+      throw new AgentGitError(`Security breach attempt: path traversal detected in '${path}'`, 'INVALID_PATH');
+    }
+    
+    return normalized;
+  }
+}
