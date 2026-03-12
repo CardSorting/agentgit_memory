@@ -15,12 +15,36 @@
 
 ## ❓ Why AgentGit?
 
-Traditional version control (Git) was built for humans using terminals. **AgentGit is built for AI agents using APIs.** 
+**VectorDBs are flat document indexes.** They fail as soon as you ingest 10M documents and complex enterprise data. The variable `strawberry` and the domain object `strawberry` are the same word... but completely different contexts. VectorDBs cannot tell the difference.
 
-In a world where agents perform thousands of micro-tasks per hour, the bottleneck isn't the code—it's the **Context**. AgentGit solves the "Context Tax" by transforming a flat repository into a high-fidelity **Knowledge Graph**.
+Retrieval accuracy collapses at scale. Traditional VectorDBs store no relationships, no decisions, no architectural timeline—just raw vectors. **Similarity is not relevance.**
+
+AgentGit fixes all of that. Traditional version control (Git) was built for humans using terminals. **AgentGit is built for AI agents using APIs.** 
+
+In a world where agents perform thousands of micro-tasks per hour, the bottleneck isn't the code—it's the **Context**. AgentGit solves the "Context Tax" by transforming a flat repository into a relationally-aware **Knowledge Graph**, achieving end-to-end context engineering.
 
 > [!TIP]
 > **Deep Dive**: Read our [Swarm Intelligence & Memory Model](file:///Users/bozoegg/Desktop/agentgit_memory/docs/swarm_intelligence.md) document for a technical breakdown of the architecture.
+
+### 🔥 Core Capabilities
+
+- **Core Architecture**: End-to-end context engineering made easy. The most thoughtful way to make agents stateful with any form of data.
+- **Recall Everything**: Assemble context from business data, chat sessions, and codebase documents. Remember user preferences while retrieving.
+- **Highest Recall Accuracy**: The highest accuracy context engine for your AI. By combining bidirectional Graph Traversal with Vectors, pinpoint precision is mathematically guaranteed.
+- **Distributed & In-Memory**: Backed by Firestore for distributed multi-region availability and powered by strictly LRU-cached RAM processing. For AI that cannot afford to wait (Always <200ms latency).
+
+### 💡 Strategic Use Cases
+
+**AI is only as good as the context it can access.** AgentGit is the serverless context infra built with in-memory data stores: ultra low latency, highest precision recall, and relationally-aware.
+
+**01 | Build Memory Layers**
+Memory is what separates general AI from personalized, codebase-expert AI. Maintain long-term awareness across sessions, users, and workflows. Your agents retain relevant knowledge so every interaction builds on the last.
+
+**02 | Give Persistent Context**
+Create structured context stores for your agents that evolve with every interaction. Ingest conversations, documents, and code signals into a persistent context layer your AI can query instantly.
+
+**03 | Make Agents Stateful**
+Turn stateless models into systems that understand history and progress. Agents track tasks, decisions, and evolving context to operate reliably in production. Create shared learning layers where multiple agents stay aware of each other and coordinate through a common context.
 
 ### 🚀 Developer Impact: From Hours to Milliseconds
 

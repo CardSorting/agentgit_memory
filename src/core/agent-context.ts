@@ -3,12 +3,14 @@ import { Connection } from './connection.js';
 import { Workspace } from './workspace.js';
 import { AgentGitError } from './errors.js';
 import { EmbeddingService } from './embedding.js';
+import { LRUCache } from './lru-cache.js';
 
 export interface AgentProfile {
   agentId: string;
   name: string;
   role: string;
   permissions: string[];
+  memoryLayer?: string[];
   createdAt: admin.firestore.Timestamp;
   lastActive: admin.firestore.Timestamp;
 }
@@ -100,12 +102,14 @@ function cosineSimilarity(a: number[], b: number[]): number {
 export class AgentContext {
   private db: admin.firestore.Firestore;
   private embeddingService: EmbeddingService | null;
+  private kbCache: LRUCache<string, KnowledgeBaseItem>;
   readonly userId: string;
 
   constructor(workspace: Workspace, embeddingService?: EmbeddingService) {
     this.db = workspace['db']; // Using standard initialization pattern, assumes Workspace was passed
     this.userId = workspace.userId;
     this.embeddingService = embeddingService || null;
+    this.kbCache = new LRUCache<string, KnowledgeBaseItem>(1000);
   }
 
   /** Base path for the user silo */
@@ -125,6 +129,7 @@ export class AgentContext {
       name,
       role,
       permissions,
+      memoryLayer: [],
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       lastActive: admin.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
@@ -137,6 +142,14 @@ export class AgentContext {
     }
     await doc.ref.update({ lastActive: admin.firestore.FieldValue.serverTimestamp() });
     return doc.data() as AgentProfile;
+  }
+
+  async appendMemoryLayer(agentId: string, memory: string): Promise<void> {
+    const ref = this.agentsCol.doc(agentId);
+    await ref.update({
+      memoryLayer: admin.firestore.FieldValue.arrayUnion(memory),
+      lastActive: admin.firestore.FieldValue.serverTimestamp()
+    });
   }
 
   // ─── KNOWLEDGE BASES ───
@@ -159,7 +172,7 @@ export class AgentContext {
       embedding = await this.embeddingService.embedText(content, 'RETRIEVAL_DOCUMENT');
     }
     
-    await kbRef.set({
+    const kbData = {
       itemId: kbRef.id,
       type,
       content,
@@ -171,8 +184,19 @@ export class AgentContext {
       hubScore: edges.length, // Initial score is just outbound count
       expiresAt: options.expiresAt || null,
       metadata: options.metadata || {},
-      createdAt: admin.firestore.FieldValue.serverTimestamp()
+      createdAt: admin.firestore.Timestamp.now()
+    };
+    
+    // We use a concrete Timestamp in memory for immediate caching, 
+    // but the DB write will use serverTimestamp for exact server ordering if preferred,
+    // though Timestamp.now() is usually acceptable to avoid the type mismatch.
+    await kbRef.set({
+       ...kbData,
+       createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
+
+    // Warm up the LRU cache
+    this.kbCache.set(kbRef.id, kbData as unknown as KnowledgeBaseItem);
 
     // Build bidirectional index: write reverse edges on all targets
     await this._syncOutboundEdges(kbRef.id, edges);
@@ -214,6 +238,12 @@ export class AgentContext {
     }
 
     await this.kbCol.doc(kbId).update(updatePayload);
+
+    // Update the LRU cache if it is currently cached
+    if (this.kbCache.has(kbId)) {
+      const existingCache = this.kbCache.get(kbId)!;
+      this.kbCache.set(kbId, { ...existingCache, ...updatePayload } as KnowledgeBaseItem);
+    }
   }
 
   /**
@@ -245,6 +275,7 @@ export class AgentContext {
     }
 
     await this.kbCol.doc(kbId).delete();
+    this.kbCache.delete(kbId);
   }
 
   /**
@@ -310,15 +341,43 @@ export class AgentContext {
     });
     await this._syncOutboundEdges(targetId, cleanedEdges);
 
+    // Update cache
+    this.kbCache.delete(sourceId);
+    if (this.kbCache.has(targetId)) {
+      const existingCache = this.kbCache.get(targetId)!;
+      this.kbCache.set(targetId, {
+        ...existingCache,
+        content: mergedContent,
+        tags: mergedTags,
+        edges: cleanedEdges,
+        confidence: mergedConfidence,
+        metadata: { ...target.metadata, ...source.metadata, mergedFrom: sourceId }
+      });
+    }
+
     // Delete source (this also cleans its outbound edges)
     await this._removeOutboundEdges(sourceId, source.edges || []);
     await this.kbCol.doc(sourceId).delete();
   }
 
   async getKnowledge(kbId: string): Promise<KnowledgeBaseItem> {
+    const cached = this.kbCache.get(kbId);
+    if (cached) return cached;
+
     const doc = await this.kbCol.doc(kbId).get();
     if (!doc.exists) throw new AgentGitError(`KB Item ${kbId} not found`, 'FILE_NOT_FOUND');
-    return doc.data() as KnowledgeBaseItem;
+    
+    const data = doc.data() as KnowledgeBaseItem;
+    this.kbCache.set(kbId, data);
+    return data;
+  }
+
+  getCacheStats() {
+    return {
+      hits: this.kbCache.hits,
+      misses: this.kbCache.misses,
+      size: this.kbCache.size
+    };
   }
 
   // ─── BIDIRECTIONAL EDGE MANAGEMENT ───
@@ -422,15 +481,32 @@ export class AgentContext {
       
       if (idsToFetch.length === 0) break;
 
-      // PRE-FETCH OPTIMIZATION: If we are not at max depth, we can pre-fetch 
-      // the potential next level nodes to minimize future turn-around time.
-      const refs = idsToFetch.map(id => this.kbCol.doc(id));
-      const snaps = await this.db.getAll(...refs);
+      // PRE-FETCH OPTIMIZATION (LRU CACHE AWARE): 
+      // First, attempt to grab as many from LRU cache to reduce Firestore reads.
+      const cachedNodes = new Map<string, KnowledgeBaseItem>();
+      const missingIds: string[] = [];
+      for (const id of idsToFetch) {
+        const cached = this.kbCache.get(id);
+        if (cached) cachedNodes.set(id, cached);
+        else missingIds.push(id);
+      }
 
-      for (const snap of snaps) {
-        if (!snap.exists) continue;
-        const data = snap.data() as KnowledgeBaseItem;
-        visited.add(snap.id);
+      // Pre-fetch the missing IDs from Firestore
+      const snaps = missingIds.length > 0 ? await this.db.getAll(...missingIds.map(id => this.kbCol.doc(id))) : [];
+
+      // Combine cached and freshly fetched data
+      for (const id of idsToFetch) {
+        let data: KnowledgeBaseItem;
+        if (cachedNodes.has(id)) {
+           data = cachedNodes.get(id)!;
+        } else {
+           const snap = snaps.find(s => s.id === id);
+           if (!snap || !snap.exists) continue;
+           data = snap.data() as KnowledgeBaseItem;
+           this.kbCache.set(id, data);
+        }
+
+        visited.add(data.itemId);
         results.push(data);
 
         if (depth < maxDepth) {
@@ -644,7 +720,14 @@ export class AgentContext {
       candidates = candidates.filter(c => c.content.toLowerCase().includes(qLower));
     }
 
-    return candidates.slice(0, limit);
+    const finalResults = candidates.slice(0, limit);
+    for (const res of finalResults) {
+      if (!this.kbCache.has(res.itemId)) {
+        this.kbCache.set(res.itemId, res);
+      }
+    }
+
+    return finalResults;
   }
 
   /** 

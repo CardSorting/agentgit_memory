@@ -1,5 +1,6 @@
 import * as os from 'os';
 import admin from 'firebase-admin';
+import { LRUCache } from './lru-cache.js';
 
 export interface EnvironmentMetadata {
   osName: string;
@@ -19,6 +20,7 @@ export class EnvironmentTracker {
   };
 
   private static DEFAULT_TASK_BUDGET = 5.0; // $5.00 default budget per task
+  private static trackerCache = new LRUCache<string, any>(100);
 
   /**
    * Captures the current system and process environment metadata.
@@ -105,6 +107,11 @@ export class EnvironmentTracker {
     }
 
     await batch.commit();
+
+    // Invalidate caches so the next read sees the increment
+    this.trackerCache.delete('global');
+    this.trackerCache.delete(`agent_${agentId}`);
+    if (taskId) this.trackerCache.delete(`task_${taskId}`);
   }
 
   /**
@@ -118,17 +125,22 @@ export class EnvironmentTracker {
     if (taskId) docId = `task_${taskId}`;
     else if (agentId) docId = `agent_${agentId}`;
 
+    const cached = this.trackerCache.get(docId);
+    if (cached) return cached;
+
     const snap = await aggregateCol.doc(docId).get();
     if (!snap.exists) {
       return { totalCommits: 0, totalTokens: 0, totalCost: 0 };
     }
 
     const data = snap.data()!;
-    return {
+    const statsObj = {
       totalCommits: data.totalCommits || 0,
       totalTokens: data.totalTokens || 0,
       totalCost: data.totalCost || 0
     };
+    this.trackerCache.set(docId, statsObj);
+    return statsObj;
   }
 
   /**
@@ -155,10 +167,15 @@ Avg Tokens/Commit: ${efficiency}
    * Calculates the dynamic budget for a specific task based on its complexity.
    */
   static async getTaskBudget(db: admin.firestore.Firestore, basePath: string, taskId: string): Promise<number> {
+    const cached = this.trackerCache.get(`budget_${taskId}`);
+    if (cached) return cached;
+    
     const taskDoc = await db.collection(`${basePath}/tasks`).doc(taskId).get();
     if (!taskDoc.exists) return this.DEFAULT_TASK_BUDGET;
     const complexity = taskDoc.data()?.complexity || 1.0;
-    return this.DEFAULT_TASK_BUDGET * complexity;
+    const limit = this.DEFAULT_TASK_BUDGET * complexity;
+    this.trackerCache.set(`budget_${taskId}`, limit);
+    return limit;
   }
 
   /**

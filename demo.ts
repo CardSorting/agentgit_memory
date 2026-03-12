@@ -91,7 +91,7 @@ async function hyperDemo() {
   console.log(`   Patch created with ${patch.nodes.length} nodes and ${Object.keys(patch.files).length} file snapshots.`);
   
   await repo.createBranch('patch-target', 'main');
-  await repo.reset('patch-target', baseId); // Move back to base
+  await repo.reset('patch-target', baseId, 'Alice'); // Move back to base
   await repo.applyPatch('patch-target', patch, 'Alice');
   const patchStatus = await repo.status('patch-target');
   console.log(`   Patch applied. Branch 'patch-target' head: ${patchStatus.headMessage}`);

@@ -603,6 +603,23 @@ export class AgentGitMCP {
       );
 
       this.server.tool(
+        'agentgit_append_memory_layer',
+        'Append a long-term directive or context string to the agent\'s persistent Memory Layer. This context survives across tasks.',
+        {
+          agentId: z.string().describe('Agent Identity ID'),
+          memory: z.string().describe('The context or directive string to remember')
+        },
+        async (args) => {
+          try {
+            await this.agentContext!.appendMemoryLayer(args.agentId, args.memory);
+            return { content: [{ type: 'text', text: `Successfully appended memory to ${args.agentId}'s memory layer.` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
         'agentgit_spawn_task',
         'Initialize a new task for an agent. Complexity (1.0-10.0) scales the economic budget and context depth.',
         {
@@ -835,6 +852,20 @@ export class AgentGitMCP {
             }
             const report = EnvironmentTracker.getReport(stats, budget);
             return { content: [{ type: 'text', text: report }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_context_cache_stats',
+        'Audit the ultra-low latency (<200ms) graph in-memory cache. View hits, misses, and current size.',
+        {},
+        async () => {
+          try {
+            const stats = this.agentContext!.getCacheStats();
+            return { content: [{ type: 'text', text: JSON.stringify(stats, null, 2) }] };
           } catch (e: any) {
             return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
           }

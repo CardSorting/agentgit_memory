@@ -1,6 +1,7 @@
 import { Connection } from './connection.js';
 import { AgentGitError } from './errors.js';
 import { FileTree } from './file-tree.js';
+import type { FileEntry } from './file-tree.js';
 import { executor } from './executor.js';
 import { EnvironmentTracker, telemetryQueue } from './tracker.js';
 import { TaskMutex } from './mutex.js';
@@ -131,6 +132,11 @@ export class Repository {
   private basePath: string;
   private taskId?: string;
 
+  private nodeCache = new LRUCache<string, MemoryNode>(1000);
+  private refCache = new LRUCache<string, string>(100);
+  private fileCache = new LRUCache<string, FileEntry>(500);
+  private rawTreeCache = new LRUCache<string, TreeSnapshot>(1000);
+
   constructor(dbOrConnection: admin.firestore.Firestore | Connection, basePathOrRepoId: string) {
     if (dbOrConnection instanceof Connection) {
       this.db = dbOrConnection.getFirestore();
@@ -156,6 +162,7 @@ export class Repository {
   getBasePath(): string { return this.basePath; }
   getDb(): admin.firestore.Firestore { return this.db; }
   getTreesCol() { return this.treesCol; }
+  getFileCache() { return this.fileCache; }
 
   setTaskId(taskId: string): void {
     this.taskId = taskId;
@@ -173,19 +180,35 @@ export class Repository {
   // ─── Ref Resolution ───
 
   async resolveRef(ref: string): Promise<string> {
+    const cached = this.refCache.get(ref);
+    if (cached) return cached;
+
+    let targetId: string | null = null;
     const branchDoc = await this.branchesCol.doc(ref).get();
-    if (branchDoc.exists) return branchDoc.data()!.head;
-    const tagDoc = await this.tagsCol.doc(ref).get();
-    if (tagDoc.exists) return tagDoc.data()!.head;
-    const nodeDoc = await this.nodesCol.doc(ref).get();
-    if (nodeDoc.exists) return ref;
-    throw new AgentGitError(`Ref '${ref}' not found`, 'REF_NOT_FOUND');
+    if (branchDoc.exists) targetId = branchDoc.data()!.head;
+    else {
+      const tagDoc = await this.tagsCol.doc(ref).get();
+      if (tagDoc.exists) targetId = tagDoc.data()!.head;
+      else {
+        const nodeDoc = await this.nodesCol.doc(ref).get();
+        if (nodeDoc.exists) targetId = ref;
+      }
+    }
+
+    if (!targetId) throw new AgentGitError(`Ref '${ref}' not found`, 'REF_NOT_FOUND');
+    this.refCache.set(ref, targetId);
+    return targetId;
   }
 
   private async getNode(nodeId: string): Promise<MemoryNode> {
+    const cached = this.nodeCache.get(nodeId);
+    if (cached) return cached;
+
     const doc = await this.nodesCol.doc(nodeId).get();
     if (!doc.exists) throw new AgentGitError(`Node '${nodeId}' not found`, 'NODE_NOT_FOUND');
-    return doc.data() as MemoryNode;
+    const data = doc.data() as MemoryNode;
+    this.nodeCache.set(nodeId, data);
+    return data;
   }
 
   /**
@@ -193,9 +216,31 @@ export class Repository {
    */
   async bulkGetNodes(nodeIds: string[]): Promise<MemoryNode[]> {
     if (nodeIds.length === 0) return [];
-    const refs = nodeIds.map(id => this.nodesCol.doc(id));
-    const snaps = await this.db.getAll(...refs);
-    return snaps.filter(s => s.exists).map(s => s.data() as MemoryNode);
+    
+    const results: MemoryNode[] = [];
+    const missingIds: string[] = [];
+    
+    for (const id of nodeIds) {
+      const cached = this.nodeCache.get(id);
+      if (cached) results.push(cached);
+      else missingIds.push(id);
+    }
+    
+    if (missingIds.length > 0) {
+      const refs = missingIds.map(id => this.nodesCol.doc(id));
+      const snaps = await this.db.getAll(...refs);
+      for (const snap of snaps) {
+        if (snap.exists) {
+           const data = snap.data() as MemoryNode;
+           this.nodeCache.set(snap.id, data);
+           results.push(data);
+        }
+      }
+    }
+    
+    // Sort results by original requested order
+    const nodeMap = new Map(results.map(n => [n.id, n]));
+    return nodeIds.map(id => nodeMap.get(id)).filter(Boolean) as MemoryNode[];
   }
 
   // ─── Branch Operations ───
@@ -203,23 +248,16 @@ export class Repository {
   async createBranch(name: string, fromBranchOrNode?: string, options: { isEphemeral?: boolean } = {}): Promise<void> {
     let headNodeId = '';
     if (fromBranchOrNode) {
-      const branchDoc = await this.branchesCol.doc(fromBranchOrNode).get();
-      if (branchDoc.exists) {
-        headNodeId = branchDoc.data()!.head;
-      } else {
-        const nodeDoc = await this.nodesCol.doc(fromBranchOrNode).get();
-        if (nodeDoc.exists) {
-          headNodeId = fromBranchOrNode;
-        } else {
-          throw new AgentGitError(`Source ${fromBranchOrNode} not found`, 'REF_NOT_FOUND');
-        }
-      }
+      headNodeId = await this.resolveRef(fromBranchOrNode);
     }
     await this.branchesCol.doc(name).set({
       name, head: headNodeId,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       isEphemeral: !!options.isEphemeral
     });
+    if (headNodeId) {
+      this.refCache.set(name, headNodeId);
+    }
   }
 
   async listBranches(options: { limit?: number; startAfter?: string } = {}): Promise<string[]> {
@@ -238,6 +276,7 @@ export class Repository {
       throw new AgentGitError('Cannot delete protected branch', 'PROTECTED_BRANCH');
     }
     await this.branchesCol.doc(name).delete();
+    this.refCache.delete(name);
   }
 
   // ─── Commit (Transactional) ───
@@ -349,6 +388,10 @@ export class Repository {
     };
     transaction.set(nodeRef, newNode);
     transaction.update(branchRef, { head: nodeId });
+    
+    // Memory Cache invalidation/warming
+    this.nodeCache.set(nodeId, newNode);
+    this.refCache.set(branchName, nodeId);
   }
 
   /**
@@ -361,26 +404,19 @@ export class Repository {
   // ─── Checkout ───
 
   async checkout(branchOrRef: string): Promise<MemoryNode | null> {
-    let nodeId = branchOrRef;
-    const branchDoc = await this.branchesCol.doc(branchOrRef).get();
-    if (branchDoc.exists) {
-      nodeId = branchDoc.data()!.head;
-    } else {
-      const tagDoc = await this.tagsCol.doc(branchOrRef).get();
-      if (tagDoc.exists) {
-        nodeId = tagDoc.data()!.head;
+    try {
+      const nodeId = await this.resolveRef(branchOrRef);
+      const node = await this.getNode(nodeId);
+      
+      // Resolve full tree if this is a diff or hierarchical node
+      if (!node.tree || node.metadata?.isHierarchical) {
+        node.tree = await this.resolveTree(node);
       }
+      return node;
+    } catch (e) {
+      if (e instanceof AgentGitError && e.code === 'REF_NOT_FOUND') return null;
+      throw e;
     }
-    if (!nodeId) return null;
-    const nodeDoc = await this.nodesCol.doc(nodeId).get();
-    if (!nodeDoc.exists) return null;
-
-    const node = nodeDoc.data() as MemoryNode;
-    // Resolve full tree if this is a diff or hierarchical node
-    if (!node.tree || node.metadata?.isHierarchical) {
-      node.tree = await this.resolveTree(node);
-    }
-    return node;
   }
 
   private treeCache = new LRUCache<string, Record<string, string>>(512);
@@ -423,9 +459,29 @@ export class Repository {
     const hash = this.treeHash(entries);
     const docRef = this.treesCol.doc(hash);
     const snap = await transaction.get(docRef);
+    const snapshotObj = { id: hash, entries };
     if (!snap.exists) {
-      transaction.set(docRef, { id: hash, entries });
+      transaction.set(docRef, snapshotObj);
     }
+    // Pre-warm the cache so the next read is instant
+    this.rawTreeCache.set(hash, snapshotObj);
+    return hash;
+  }
+
+  /**
+   * Writes a tree snapshot to the CAS trees collection outside of a transaction.
+   * Useful for operations that don't need transactional integrity for tree writes.
+   */
+  public async writeTreeIsolated(entries: Record<string, TreeEntry>): Promise<string> {
+    const hash = this.treeHash(entries);
+    const docRef = this.treesCol.doc(hash);
+    const snapshotObj = { id: hash, entries };
+    // Check existence to avoid unnecessary writes
+    const snap = await docRef.get();
+    if (!snap.exists) {
+      await docRef.set(snapshotObj);
+    }
+    this.rawTreeCache.set(hash, snapshotObj);
     return hash;
   }
 
@@ -433,9 +489,14 @@ export class Repository {
    * Reads a tree snapshot by hash.
    */
   public async readTree(hash: string): Promise<TreeSnapshot> {
+    const cached = this.rawTreeCache.get(hash);
+    if (cached) return cached;
+
     const doc = await this.treesCol.doc(hash).get();
     if (!doc.exists) throw new AgentGitError(`Tree ${hash} not found`, 'TREE_NOT_FOUND');
-    return doc.data() as TreeSnapshot;
+    const data = doc.data() as TreeSnapshot;
+    this.rawTreeCache.set(hash, data);
+    return data;
   }
 
   /**
@@ -495,15 +556,15 @@ export class Repository {
   // ─── Tag ───
 
   async tag(tagName: string, branchOrNode: string): Promise<void> {
-    let nodeId = branchOrNode;
-    const branchDoc = await this.branchesCol.doc(branchOrNode).get();
-    if (branchDoc.exists) { nodeId = branchDoc.data()!.head; }
-    const nodeDoc = await this.nodesCol.doc(nodeId).get();
-    if (!nodeDoc.exists) throw new AgentGitError(`Node ${nodeId} not found`, 'NODE_NOT_FOUND');
+    const nodeId = await this.resolveRef(branchOrNode);
+    // Ensure the node exists before tagging
+    await this.getNode(nodeId);
+
     await this.tagsCol.doc(tagName).set({
       name: tagName, head: nodeId,
       createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
+    this.refCache.set(tagName, nodeId);
   }
 
   async listTags(options: { limit?: number; startAfter?: string } = {}): Promise<string[]> {
@@ -520,16 +581,17 @@ export class Repository {
   // ─── History ───
 
   async history(branchOrNode: string, limit: number = 10): Promise<MemoryNode[]> {
-    let currentNodeId = branchOrNode;
-    const branchDoc = await this.branchesCol.doc(branchOrNode).get();
-    if (branchDoc.exists) { currentNodeId = branchDoc.data()!.head; }
+    let currentNodeId = await this.resolveRef(branchOrNode);
     const result: MemoryNode[] = [];
     while (currentNodeId && result.length < limit) {
-      const nodeDoc = await this.nodesCol.doc(currentNodeId).get();
-      if (!nodeDoc.exists) break;
-      const nodeData = nodeDoc.data() as MemoryNode;
-      result.push(nodeData);
-      currentNodeId = nodeData.parentId || '';
+      try {
+        const nodeData = await this.getNode(currentNodeId);
+        result.push(nodeData);
+        currentNodeId = nodeData.parentId || '';
+      } catch (e) {
+        if (e instanceof AgentGitError && e.code === 'NODE_NOT_FOUND') break;
+        throw e;
+      }
     }
     return result;
   }
@@ -538,13 +600,9 @@ export class Repository {
 
   async merge(sourceBranch: string, targetBranch: string, author: string): Promise<string | null> {
     return executor.execute(`merge:${sourceBranch}->${targetBranch}`, async () => {
-      const sourceDoc = await this.branchesCol.doc(sourceBranch).get();
-      const targetDoc = await this.branchesCol.doc(targetBranch).get();
-      if (!sourceDoc.exists || !targetDoc.exists) {
-        throw new AgentGitError('Source or target branch not found', 'BRANCH_NOT_FOUND');
-      }
-      const sourceHead = sourceDoc.data()!.head;
-      const targetHead = targetDoc.data()!.head;
+      const sourceHead = await this.resolveRef(sourceBranch);
+      const targetHead = await this.resolveRef(targetBranch);
+
       if (sourceHead === targetHead) return null;
 
       const lcaId = await this.findLCA(sourceHead, targetHead);
@@ -565,9 +623,9 @@ export class Repository {
       let conflictResult: ConflictResult;
       let newTreeHash: string | undefined;
 
-      const sourceNode = await this.checkout(sourceHead);
-      const targetNode = await this.checkout(targetHead);
-      const baseNode = await this.checkout(lcaId);
+      const sourceNode = await this.getNode(sourceHead);
+      const targetNode = await this.getNode(targetHead);
+      const baseNode = await this.getNode(lcaId);
 
       if (sourceNode?.metadata?.isHierarchical && targetNode?.metadata?.isHierarchical && baseNode?.metadata?.isHierarchical) {
         // High-Performance Hierarchical Merge
@@ -866,18 +924,50 @@ export class Repository {
 
   // ─── RESET (Hard) ───
 
-  async reset(branch: string, targetNodeId: string): Promise<void> {
-    await executor.execute(`reset:${branch}`, async () => {
-      const nodeDoc = await this.nodesCol.doc(targetNodeId).get();
-      if (!nodeDoc.exists) throw new AgentGitError(`Node '${targetNodeId}' not found`, 'NODE_NOT_FOUND');
-
+  async reset(branch: string, targetRef: string, author: string, options: { mode?: 'hard' | 'soft'; usage?: Usage; metadata?: Record<string, any> } = {}): Promise<void> {
+    return executor.execute(`reset:${branch}`, async () => {
+      const targetNodeId = await this.resolveRef(targetRef);
+      const branchHeadId = await this.resolveRef(branch);
       const branchRef = this.branchesCol.doc(branch);
-      const branchDoc = await branchRef.get();
-      if (!branchDoc.exists) throw new AgentGitError(`Branch '${branch}' not found`, 'BRANCH_NOT_FOUND');
+      
+      // Ensure branch exists
+      if (!branchHeadId) throw new AgentGitError(`Branch '${branch}' not found`, 'BRANCH_NOT_FOUND');
+      // Ensure target node exists
+      await this.getNode(targetNodeId);
 
-      const oldHead = branchDoc.data()?.head || null;
-      await branchRef.update({ head: targetNodeId });
-      await this.recordRefLog(branch, oldHead, targetNodeId, 'system', 'reset', `Reset to ${targetNodeId}`);
+      const oldHead = branchHeadId; // The current head before reset
+      const mode = options.mode || 'hard';
+      let finalNodeId = targetNodeId;
+
+      if (mode === 'soft') {
+        // For soft reset, we create a new node that points to the targetNodeId's tree
+        // but has the current branch head as its parent. This effectively "rewrites" history
+        // by creating a new commit that represents the state of targetNodeId, but keeps
+        // the original branch history accessible via its parent.
+        const targetNode = await this.getNode(targetNodeId);
+        const diffNodeId = this.generateNodeId();
+        const diffNode: MemoryNode = {
+          id: diffNodeId,
+          parentId: branchHeadId, // Parent is the original head of the branch
+          data: {}, // Data can be empty or reflect the targetNode's data if needed
+          message: `soft reset to ${targetRef}`,
+          author,
+          timestamp: admin.firestore.FieldValue.serverTimestamp() as admin.firestore.Timestamp,
+          type: 'diff', // Or 'snapshot' depending on desired behavior
+          tree: targetNode.tree || await this.resolveTree(targetNode), // The tree state of the target
+          usage: options.usage,
+          metadata: { ...options.metadata, resetMode: 'soft', environment: EnvironmentTracker.capture() },
+        };
+        await this.nodesCol.doc(diffNodeId).set(diffNode);
+        
+        // Memory Cache injection
+        this.nodeCache.set(diffNodeId, diffNode);
+        finalNodeId = diffNodeId;
+      }
+
+      await branchRef.update({ head: finalNodeId });
+      this.refCache.set(branch, finalNodeId);
+      await this.recordRefLog(branch, oldHead, finalNodeId, author, 'reset', `Reset to ${targetRef} (${mode} mode)`);
     });
   }
 
@@ -1106,7 +1196,7 @@ export class Repository {
       if (!lcaId) throw new AgentGitError('No common ancestor found for rebase', 'NO_COMMON_ANCESTOR');
 
       if (lcaId === branchHeadId) {
-        await this.reset(branch, ontoNodeId);
+        await this.reset(branch, ontoNodeId, author);
         return ontoNodeId;
       }
 
@@ -1393,7 +1483,7 @@ export class Repository {
       // If we want the state immediately *before* targetTime, targetEntry.newHead is the correct commit.
       const safeNodeId = targetEntry.newHead;
 
-      await this.reset(branch, safeNodeId);
+      await this.reset(branch, safeNodeId, author);
       await this.recordRefLog(branch, null, safeNodeId, author, 'reset', `Time Travel to ${targetTime.toISOString()} (${safeNodeId})`);
 
       return safeNodeId;

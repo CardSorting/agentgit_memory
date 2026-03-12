@@ -90,6 +90,9 @@ export class FileTree {
       author,
     };
 
+    // Warm up the LRU cache immediately
+    this.repo.getFileCache().set(fileDocId, fileEntry);
+
     const nodeId = this.repo.generateNodeId();
     const message = options.message || `write ${normalizedPath}`;
 
@@ -198,12 +201,18 @@ export class FileTree {
       throw new AgentGitError(`Path '${normalizedPath}' is a sub-repo, use listSubRepos to inspect.`, 'INVALID_PATH');
     }
 
+    // CHECK CACHE
+    const cachedFile = this.repo.getFileCache().get(fileDocId);
+    if (cachedFile) return cachedFile;
+
     const fileDoc = await this.filesCol.doc(fileDocId).get();
     if (!fileDoc.exists) {
       throw new AgentGitError(`File document '${fileDocId}' missing from storage`, 'FILE_CORRUPT');
     }
 
-    return fileDoc.data() as FileEntry;
+    const data = fileDoc.data() as FileEntry;
+    this.repo.getFileCache().set(fileDocId, data);
+    return data;
   }
 
   /**
@@ -244,12 +253,18 @@ export class FileTree {
       throw new AgentGitError(`File '${normalizedPath}' not found at node '${nodeId}'`, 'FILE_NOT_FOUND');
     }
 
+    // CHECK CACHE
+    const cachedFile = this.repo.getFileCache().get(fileDocId);
+    if (cachedFile) return cachedFile;
+
     const fileDoc = await this.filesCol.doc(fileDocId).get();
     if (!fileDoc.exists) {
       throw new AgentGitError(`File document '${fileDocId}' missing from storage`, 'FILE_CORRUPT');
     }
 
-    return fileDoc.data() as FileEntry;
+    const data = fileDoc.data() as FileEntry;
+    this.repo.getFileCache().set(fileDocId, data);
+    return data;
   }
 
   /**
