@@ -186,8 +186,14 @@ export class Repository {
     });
   }
 
-  async listBranches(): Promise<string[]> {
-    const snapshot = await this.branchesCol.get();
+  async listBranches(options: { limit?: number; startAfter?: string } = {}): Promise<string[]> {
+    let query: admin.firestore.Query = this.branchesCol;
+    if (options.limit) query = query.limit(options.limit);
+    if (options.startAfter) {
+      const doc = await this.branchesCol.doc(options.startAfter).get();
+      if (doc.exists) query = query.startAfter(doc);
+    }
+    const snapshot = await query.get();
     return snapshot.docs.map((doc: admin.firestore.QueryDocumentSnapshot) => doc.id);
   }
 
@@ -275,8 +281,14 @@ export class Repository {
     });
   }
 
-  async listTags(): Promise<string[]> {
-    const snapshot = await this.tagsCol.get();
+  async listTags(options: { limit?: number; startAfter?: string } = {}): Promise<string[]> {
+    let query: admin.firestore.Query = this.tagsCol;
+    if (options.limit) query = query.limit(options.limit);
+    if (options.startAfter) {
+      const doc = await this.tagsCol.doc(options.startAfter).get();
+      if (doc.exists) query = query.startAfter(doc);
+    }
+    const snapshot = await query.get();
     return snapshot.docs.map((doc: admin.firestore.QueryDocumentSnapshot) => doc.id);
   }
 
@@ -637,8 +649,10 @@ export class Repository {
 
   // ─── REFLOG ───
 
-  async getRefLog(branch: string): Promise<RefLogEntry[]> {
-    const snapshot = await this.refLogCol.where('ref', '==', branch).orderBy('timestamp', 'desc').get();
+  async getRefLog(branch: string, options: { limit?: number } = {}): Promise<RefLogEntry[]> {
+    let query = this.refLogCol.where('ref', '==', branch).orderBy('timestamp', 'desc');
+    if (options.limit) query = query.limit(options.limit);
+    const snapshot = await query.get();
     return snapshot.docs.map(doc => doc.data() as RefLogEntry);
   }
 
@@ -699,7 +713,16 @@ export class Repository {
     const reachable = new Set<string>();
     const branches = await this.branchesCol.get();
     const tags = await this.tagsCol.get();
-    const heads = [...branches.docs.map(d => d.data().head), ...tags.docs.map(d => d.data().head)].filter(Boolean);
+    const stashes = await this.stashesCol.get();
+    const reflog = await this.refLogCol.get();
+
+    const heads = [
+      ...branches.docs.map(d => d.data().head),
+      ...tags.docs.map(d => d.data().head),
+      ...stashes.docs.map(d => d.data().nodeId),
+      ...reflog.docs.map(d => d.data().newHead),
+      ...reflog.docs.map(d => d.data().oldHead)
+    ].filter(Boolean);
 
     for (const head of heads) {
       let curr: string | null = head;
@@ -713,14 +736,27 @@ export class Repository {
 
     const allNodes = await this.nodesCol.get();
     let deletedCount = 0;
-    const batch = this.db.batch();
+    const CHUNK_SIZE = 400; // Firestore limit is 500, we play safe
+    let currentBatch = this.db.batch();
+    let opsCount = 0;
+
     for (const n of allNodes.docs) {
       if (!reachable.has(n.id)) {
-        batch.delete(n.ref);
+        currentBatch.delete(n.ref);
         deletedCount++;
+        opsCount++;
+
+        if (opsCount >= CHUNK_SIZE) {
+          await currentBatch.commit();
+          currentBatch = this.db.batch();
+          opsCount = 0;
+        }
       }
     }
-    await batch.commit();
+
+    if (opsCount > 0) {
+      await currentBatch.commit();
+    }
     return { deletedCount };
   }
 

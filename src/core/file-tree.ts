@@ -33,9 +33,13 @@ export class FileTree {
     return this.db.collection(`${this.repo.getBasePath()}/files`);
   }
 
-  /** Deterministic document ID from a file path */
-  private fileDocId(path: string): string {
-    return crypto.createHash('sha256').update(path).digest('hex').slice(0, 20);
+  /** Deterministic document ID from file content and encoding (CAS) */
+  private fileDocId(content: string, encoding: string): string {
+    return crypto.createHash('sha256')
+      .update(content)
+      .update(encoding)
+      .digest('hex')
+      .slice(0, 32);
   }
 
   private normalizePath(path: string): string {
@@ -64,7 +68,7 @@ export class FileTree {
     }
 
     const encoding = options.encoding || 'utf-8';
-    const fileDocId = this.fileDocId(normalizedPath);
+    const fileDocId = this.fileDocId(content, encoding);
     const fileRef = this.filesCol.doc(fileDocId);
 
     const fileEntry: FileEntry = {

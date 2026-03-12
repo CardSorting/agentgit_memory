@@ -59,19 +59,37 @@ export class ActionExecutor {
     throw new Error(`[ActionExecutor] Task ${taskId} failed after max retries`);
   }
 
+  private static queues = new Map<string, (() => void)[]>();
+
   private async withConcurrency<T>(group: string, op: () => Promise<T>): Promise<T> {
-    while ((ActionExecutor.activeOperations.get(group) || 0) >= ActionExecutor.MAX_CONCURRENCY) {
-      await new Promise(r => setTimeout(r, 100)); // Simple polling wait
+    const active = ActionExecutor.activeOperations.get(group) || 0;
+    
+    if (active >= ActionExecutor.MAX_CONCURRENCY) {
+      // Wait for a slot in the queue
+      await new Promise<void>(resolve => {
+        const queue = ActionExecutor.queues.get(group) || [];
+        queue.push(resolve);
+        ActionExecutor.queues.set(group, queue);
+      });
     }
 
-    const current = ActionExecutor.activeOperations.get(group) || 0;
-    ActionExecutor.activeOperations.set(group, current + 1);
+    ActionExecutor.activeOperations.set(group, (ActionExecutor.activeOperations.get(group) || 0) + 1);
 
     try {
       return await op();
     } finally {
       const remaining = (ActionExecutor.activeOperations.get(group) || 1) - 1;
       ActionExecutor.activeOperations.set(group, remaining);
+      
+      // Notify the next in queue if any
+      const queue = ActionExecutor.queues.get(group);
+      if (queue && queue.length > 0) {
+        const next = queue.shift()!;
+        if (queue.length === 0) {
+          ActionExecutor.queues.delete(group);
+        }
+        next();
+      }
     }
   }
 

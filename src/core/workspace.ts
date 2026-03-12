@@ -112,8 +112,17 @@ export class Workspace {
   /**
    * List all repositories in this workspace.
    */
-  async listRepos(): Promise<string[]> {
-    const snapshot = await this.reposCol.get();
+  /**
+   * List repositories in this workspace with pagination.
+   */
+  async listRepos(options: { limit?: number; startAfter?: string } = {}): Promise<string[]> {
+    let query: admin.firestore.Query = this.reposCol;
+    if (options.limit) query = query.limit(options.limit);
+    if (options.startAfter) {
+      const doc = await this.reposCol.doc(options.startAfter).get();
+      if (doc.exists) query = query.startAfter(doc);
+    }
+    const snapshot = await query.get();
     return snapshot.docs.map(doc => doc.id);
   }
 
@@ -127,16 +136,24 @@ export class Workspace {
     if (!doc.exists) {
       throw new AgentGitError(`Repository '${repoId}' not found`, 'REPO_NOT_FOUND');
     }
-    // Delete subcollections
-    const subcollections = ['branches', 'nodes', 'tags', 'files'];
+    // Delete subcollections with chunked batching
+    const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes'];
+    const CHUNK_SIZE = 400;
+
     for (const sub of subcollections) {
       const col = repoRef.collection(sub);
       const docs = await col.listDocuments();
-      const batch = this.db.batch();
-      for (const d of docs) {
-        batch.delete(d);
+      
+      let i = 0;
+      while (i < docs.length) {
+        const batch = this.db.batch();
+        const chunk = docs.slice(i, i + CHUNK_SIZE);
+        for (const d of chunk) {
+          batch.delete(d);
+        }
+        await batch.commit();
+        i += CHUNK_SIZE;
       }
-      await batch.commit();
     }
     await repoRef.delete();
   }
@@ -165,15 +182,22 @@ export class Workspace {
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
 
-      // Copy all subcollections
-      const subcollections = ['branches', 'nodes', 'tags', 'files'];
+      // Copy all subcollections with chunked batching
+      const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes'];
+      const CHUNK_SIZE = 400;
+
       for (const sub of subcollections) {
-        const sourceDocs = await sourceRef.collection(sub).get();
-        const batch = this.db.batch();
-        for (const d of sourceDocs.docs) {
-          batch.set(newRepoRef.collection(sub).doc(d.id), d.data());
+        const snapshot = await sourceRef.collection(sub).get();
+        let i = 0;
+        while (i < snapshot.size) {
+          const batch = this.db.batch();
+          const chunk = snapshot.docs.slice(i, i + CHUNK_SIZE);
+          for (const d of chunk) {
+            batch.set(newRepoRef.collection(sub).doc(d.id), d.data());
+          }
+          await batch.commit();
+          i += CHUNK_SIZE;
         }
-        await batch.commit();
       }
 
       const repo = new Repository(this.db, `${this.basePath}/repos/${newRepoId}`);
@@ -199,18 +223,50 @@ export class Workspace {
       
       const localHead = await localRepo.resolveRef(branch);
       
-      // Deep copy nodes from local to remote that are missing
+      // Deep copy nodes AND files from local to remote that are missing
       const history = await localRepo.history(branch, 100);
-      const remoteNodes = await remoteRepo.getDb().collection(`${remoteRepo.getBasePath()}/nodes`).get();
-      const remoteNodeIds = new Set(remoteNodes.docs.map(d => d.id));
+      const remoteDb = remoteRepo.getDb();
+      const remoteNodesCol = remoteDb.collection(`${remoteRepo.getBasePath()}/nodes`);
+      const remoteFilesCol = remoteDb.collection(`${remoteRepo.getBasePath()}/files`);
 
-      const batch = remoteRepo.getDb().batch();
+      // Collect all file IDs in the history to sync
+      const fileIdsToSync = new Set<string>();
+      const nodesToSync: any[] = [];
+
       for (const node of history) {
-        if (!remoteNodeIds.has(node.id)) {
-          batch.set(remoteRepo.getDb().collection(`${remoteRepo.getBasePath()}/nodes`).doc(node.id), node);
-        }
+        nodesToSync.push(node);
+        const tree = node.tree || node.data?.tree || {};
+        Object.values(tree).forEach(fid => fileIdsToSync.add(fid as string));
       }
-      await batch.commit();
+
+      // Sync Nodes
+      const CHUNK_SIZE = 400;
+      let i = 0;
+      while (i < nodesToSync.length) {
+        const batch = remoteDb.batch();
+        const chunk = nodesToSync.slice(i, i + CHUNK_SIZE);
+        for (const node of chunk) {
+          batch.set(remoteNodesCol.doc(node.id), node);
+        }
+        await batch.commit();
+        i += CHUNK_SIZE;
+      }
+
+      // Sync Files (Blobs)
+      const fileIdsArray = Array.from(fileIdsToSync);
+      let j = 0;
+      while (j < fileIdsArray.length) {
+        const batch = remoteDb.batch();
+        const chunk = fileIdsArray.slice(j, j + CHUNK_SIZE);
+        for (const fid of chunk) {
+          const fileDoc = await localRepo.getDb().doc(`${localRepo.getBasePath()}/files/${fid}`).get();
+          if (fileDoc.exists) {
+            batch.set(remoteFilesCol.doc(fid), fileDoc.data()!);
+          }
+        }
+        await batch.commit();
+        j += CHUNK_SIZE;
+      }
 
       // Update remote branch head
       const remoteBranches = remoteRepo.getDb().collection(`${remoteRepo.getBasePath()}/branches`);
@@ -245,14 +301,21 @@ export class Workspace {
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
 
-    const subcollections = ['branches', 'nodes', 'tags', 'files'];
+    const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes'];
+    const CHUNK_SIZE = 400;
+
     for (const sub of subcollections) {
-      const sourceDocs = await sourceRef.collection(sub).get();
-      const batch = this.db.batch();
-      for (const d of sourceDocs.docs) {
-        batch.set(newRepoRef.collection(sub).doc(d.id), d.data());
+      const snapshot = await sourceRef.collection(sub).get();
+      let i = 0;
+      while (i < snapshot.size) {
+        const batch = this.db.batch();
+        const chunk = snapshot.docs.slice(i, i + CHUNK_SIZE);
+        for (const d of chunk) {
+          batch.set(newRepoRef.collection(sub).doc(d.id), d.data());
+        }
+        await batch.commit();
+        i += CHUNK_SIZE;
       }
-      await batch.commit();
     }
     const repo = new Repository(this.db, `${this.basePath}/repos/${newRepoId}`);
     if (this.taskId) repo.setTaskId(this.taskId);

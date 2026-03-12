@@ -50,13 +50,26 @@ export class LocalMirror {
   }
 
   private async syncToCloud(hash: string, message: string): Promise<void> {
-    // In a full implementation, we could perform `git log -p` and upload the patch document.
-    // For this prototype, we record the shadow commit mapping and the message.
-    await this.repo.commit(this.branch, { shadowHash: hash }, 'mirror-agent', `[LocalMirror] ${message}`, {
-      type: 'snapshot',
-      metadata: { shadowCommitHash: hash }
-    });
-    console.log(`[LocalMirror] Successfully synced event ${hash} to cloud.`);
+    try {
+      // Get the patch content using git show
+      const patch = await this.git.show([hash, '--pretty=format:']);
+      
+      await this.repo.commit(this.branch, { shadowHash: hash }, 'mirror-agent', `[LocalMirror] ${message}`, {
+        type: 'snapshot',
+        metadata: { 
+          shadowCommitHash: hash,
+          patch: patch.trim() 
+        }
+      });
+      console.log(`[LocalMirror] Successfully synced event ${hash} to cloud.`);
+    } catch (err: any) {
+      console.error(`[LocalMirror] Failed to generate patch for ${hash}: ${err.message}`);
+      // Fallback to basic sync if patch fails
+      await this.repo.commit(this.branch, { shadowHash: hash }, 'mirror-agent', `[LocalMirror] ${message}`, {
+        type: 'snapshot',
+        metadata: { shadowCommitHash: hash }
+      });
+    }
   }
 
   /**

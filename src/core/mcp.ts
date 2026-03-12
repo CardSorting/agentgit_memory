@@ -157,6 +157,98 @@ export class AgentGitMCP {
         }
       }
     );
+
+    this.server.tool(
+      'agentgit_rebase',
+      'Rebase a branch onto another ref',
+      {
+        branch: z.string().describe('Branch to rebase'),
+        onto: z.string().describe('Ref to rebase onto'),
+        author: z.string().describe('Author name for replayed commits')
+      },
+      async (args) => {
+        try {
+          const newHead = await this.repo.rebase(args.branch, args.onto, args.author);
+          return { content: [{ type: 'text', text: `Successfully rebased. New head: ${newHead}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}. You might need to resolve conflicts manually.` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_stash',
+      'Stash current branch state without committing',
+      {
+        branch: z.string().describe('Branch to stash'),
+        label: z.string().optional().describe('Optional label for the stash')
+      },
+      async (args) => {
+        try {
+          const stashId = await this.repo.stash(args.branch, args.label);
+          return { content: [{ type: 'text', text: `Successfully stashed state. Stash ID: ${stashId}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_bisect',
+      'Find a bad commit using binary search',
+      {
+        badRef: z.string().describe('Known bad ref'),
+        goodRef: z.string().describe('Known good ref'),
+        targetFile: z.string().describe('File path to check for changes')
+      },
+      async (args) => {
+        try {
+          const result = await this.repo.bisect(args.badRef, args.goodRef, async (node) => {
+            const tree = node.tree || node.data?.tree || {};
+            return !!tree[args.targetFile];
+          });
+          return { content: [{ type: 'text', text: `Bisect complete. First "bad" node found: ${result.id} (${result.message})` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_merge',
+      'Merge one branch into another',
+      {
+        source: z.string().describe('Source branch name'),
+        target: z.string().describe('Target branch name'),
+        author: z.string().describe('Author name for the merge commit')
+      },
+      async (args) => {
+        try {
+          const resultId = await this.repo.merge(args.source, args.target, args.author);
+          return { content: [{ type: 'text', text: resultId ? `Successfully merged. New commit: ${resultId}` : 'Already up to date.' }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
+
+    this.server.tool(
+      'agentgit_cherry_pick',
+      'Apply a specific commit to a target branch',
+      {
+        nodeId: z.string().describe('Commit ID to copy'),
+        target: z.string().describe('Target branch name'),
+        author: z.string().describe('Author name for the new commit')
+      },
+      async (args) => {
+        try {
+          const resultId = await this.repo.cherryPick(args.nodeId, args.target, args.author);
+          return { content: [{ type: 'text', text: `Successfully cherry-picked into ${resultId}` }] };
+        } catch (e: any) {
+          return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+        }
+      }
+    );
   }
 
   /**

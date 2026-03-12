@@ -31,6 +31,13 @@ export class EnvironmentTracker {
   }
 
   /**
+   * Configure model pricing rates.
+   */
+  static setPricing(modelId: string, rates: { input: number; output: number }) {
+    this.PRICING[modelId] = rates;
+  }
+
+  /**
    * Estimates cost for a given usage.
    */
   static estimateCost(usage: { promptTokens: number; completionTokens: number; modelId?: string }): number {
