@@ -2,57 +2,64 @@
 
 ![AgentGit Hero](/Users/bozoegg/.gemini/antigravity/brain/effb5093-0a75-4893-9dd3-262e1e776ee9/agentgit_hero_1773295051526.png)
 
-### AI-Native Version Control & Memory Layer
-*Powered by Firebase/Firestore*
+### The Strategic Memory Layer for Agentic Swarms
+*Native Firestore • Gemini Multimodal Vectors • Bidirectional Graph Intelligence*
 
-AgentGit is a next-generation version control system designed from the ground up for **Large Language Model (LLM) agents**. It provides a git-style branching and commit model directly on top of managed cloud storage, enabling agents to maintain persistent memory, explore experimental code paths, and collaborate with zero permission friction.
-
----
-
-## 💎 Premium Features
-
-### 🚀 Zero-Permission Architecture
-Isolation is achieved via the Firestore path hierarchy (`userId/projectId`). Once an agent connects, it has **complete repo scope authority** — no complex ACLs, approval flows, or SSH key management.
-
-### 🤖 Native MCP Support
-Connect AgentGit to your favorite AI tools (like Cursor, Claude Desktop, or Windsurf) via the **Model Context Protocol (MCP)**.
-- `agentgit_list_files`: Real-time repo browsing.
-- `agentgit_diff`: Instant comparison between refs.
-- `agentgit_history`: Full lineage tracking.
-- `agentgit_status`: Repo health overview.
-- `agentgit_semantic_search`: Auto-embedded vector retrieval.
-- `agentgit_traverse_graph`: Multi-hop relationship discovery.
-
-### 📊 Intelligence Telemetry
-Every commit is enriched with system-level context and usage tracking.
-- **Cost Estimation**: Automatic calculation of LLM API costs per commit.
-- **Environment Tracking**: OS, Node version, and timestamp snapshots.
-- **Usage Reports**: Generate detailed summaries of agent resource consumption.
-
-### 🧠 Semantic Memory & Knowledge Graph
-AgentGit functions as a high-fidelity graph memory layer for agents.
-- **Bidirectional Reasoning**: Every knowledge node maintains `inboundEdges` for reverse impact analysis.
-- **Multimodal Embeddings**: Native integration with **Gemini Embedding 2** (multimodal vector space).
-- **Semantic Search**: Natural language retrieval powered by cosine similarity (Vertex AI supported).
-- **Multi-hop Traversal**: Discover interconnected context across N hops with edge type/weight filtering.
+AgentGit is a next-generation version control and memory system designed specifically for **Large Language Model (LLM) agents**. Unlike human-centric Git, AgentGit treats code and knowledge as a structured, queryable **Knowledge Graph**, enabling advanced agentic strategies like conflict detection, impact analysis, and self-compaction.
 
 ---
 
-## 🏗 Architecture
+## 🏗 Core Strategic Pillars
 
-AgentGit uses a structured document hierarchy in Firestore to represent the repository state.
+### 1. Graph-First Memory (Bidirectional Reasoning)
+Standard databases are uni-directional; AgentGit is a full **Graph Engine**. 
+- **Strategy**: Every knowledge node maintains `inboundEdges`. This allows agents to perform **Impact Analysis** (what depends on this?) as easily as **Support Discovery** (what justifies this claim?).
+- **Tactics**: Use `traverse_graph` to find conflict chains or dependency bottlenecks across N-hops.
+
+### 2. Multimodal Semantic Intelligence
+Powered by **Gemini Embedding 2**, AgentGit maps text, code, images, and documents into a unified vector space.
+- **Strategy**: Move beyond keyword matching to **Semantic Intent**. Agents find relevant historical context even if the technical terminology has shifted.
+- **Tactics**: Auto-embedding pipeline in `AgentContext` ensures every write is instantly searchable via `semantic_search`.
+
+### 3. Swarm Intelligence & Speculative Execution
+Designed for multi-agent collaboration where collisions are inevitable.
+- **Strategy**: **Speculative Branching** via "Ghost Branches" allows agents to test hypotheses in isolation.
+- **Tactics**: **Swarm Mutexes** (Claim/Release) prevent race conditions during high-frequency parallel writes.
+
+### 4. Economic & Environmental Transparency
+Every agent action has a cost. AgentGit makes this cost a first-class citizen.
+- **Strategy**: **Self-Auditing Memory**. By recording token usage and cost per commit, agents can optimize their own behavior for ROI.
+- **Tactics**: `EnvironmentTracker` snapshots the LLM model ID and cost telemetry for every repository mutation.
+
+---
+
+## 🛠 Strategic Toolset (MCP)
+
+| Category | Key Tools | Agentic Strategy |
+|---|---|---|
+| **Discovery** | `semantic_search`, `query_graph` | Finding "the needle" in massive histories via meaning. |
+| **Reasoning** | `traverse_graph`, `node_centrality` | Identifying "hub" modules or critical breaking points. |
+| **Integrity** | `merge_knowledge`, `decay_confidence` | Automatic memory cleanup and consensus building. |
+| **Execution** | `create_ghost_branch`, `claim_file` | speculative exploration and collision avoidance. |
+| **Context** | `get_task_context`, `extract_subgraph` | Minimizing context window bloat via targeted extraction. |
+
+---
+
+## 📐 Architecture: The Unified DAG
+
+AgentGit merges the Git DAG (Commits) with a Knowledge Graph (Nodes/Edges) in a single Firestore hierarchy.
 
 ```mermaid
 graph TD
-    User["/users/{userId}"] --> Project["/projects/{projectId}"]
-    Project --> Repo["/repos/{repoId}"]
-    Repo --> Branches["/branches (Heads)"]
-    Repo --> Nodes["/nodes (Commits)"]
-    Repo --> Files["/files (Blobs)"]
-    Repo --> Tags["/tags (Snapshots)"]
+    Repo["/repos/{repoId}"] --> Branches["/branches (SPECULATIVE)"]
+    Repo --> Nodes["/nodes (GENETIC HISTORY)"]
+    Repo --> KB["/knowledge (SEMANTIC GRAPH)"]
     
-    Nodes -- id:parentId --> Nodes
-    Nodes -- contains --> Tree["File Hash Tree"]
+    KB -- "supports/contradicts" --> KB
+    Nodes -- "tree_pointer" --> Files["/files (CAS BLOB)"]
+    
+    style KB fill:#f9f,stroke:#333,stroke-width:2px
+    style Nodes fill:#bbf,stroke:#333,stroke-width:2px
 ```
 
 ---
@@ -64,48 +71,23 @@ graph TD
 npm install agentgit
 ```
 
-### Basic Usage
+### Strategic Initialization
 ```typescript
-import { Connection, Workspace, AgentGitMCP } from 'agentgit';
+import { Connection, Workspace, AgentContext, EmbeddingService } from 'agentgit';
 
-const conn = new Connection({ projectId: 'your-gcp-project' });
-const ws = new Workspace(conn, 'agent-alice', 'my-project');
-await ws.init();
+// 1. Initialize with Gemini/Vertex AI Support
+const embedding = new EmbeddingService();
+const ctx = new AgentContext(ws, embedding);
 
-const repo = await ws.createRepo('core-engine');
+// 2. Perform Semantic Search
+const results = await ctx.searchKnowledge("How does the auth flow work?");
 
-// Start the MCP Server
-const mcp = new AgentGitMCP(repo);
-await mcp.start();
-
-// Write a file with usage tracking
-await repo.files().writeFile('main', 'index.ts', 'console.log("Hello AI")', 'Agent1', {
-  usage: { promptTokens: 450, completionTokens: 120, modelId: 'gpt-4o' }
-});
-
-// View the usage report
-const status = await repo.status('main');
-console.log(`Commit ${status.headNodeId} cost: $${status.usage?.totalCost}`);
+// 3. Strategic Traversal
+const impact = await ctx.traverseGraph("auth-v1", { direction: 'inbound' });
 ```
 
 ---
 
-## 🛠 Advanced Toolset
-
-| Method | Description |
-|---|---|
-| `merge()` | Multi-way merge with conflict detection. |
-| `rebase()` | Replay history onto a new base. |
-| `cherryPick()` | Selectively apply specific commits. |
-| `bisect()` | Automated binary search for bad commits. |
-| `stash()` | Temporary state storage without commits. |
-| `summarize()` | Memory compaction for long histories. |
-| `query_graph()`| Tag-based knowledge retrieval. |
-| `traverse()` | Multi-hop graph exploration. |
-| `semantic_search()`| Vector similarity ranking. |
-
----
-
 <div align="center">
-  <sub>Built for the future of agentic coding.</sub>
+  <sub>Built for the future of autonomous agentic systems.</sub>
 </div>
