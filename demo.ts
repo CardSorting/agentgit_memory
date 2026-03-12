@@ -1,0 +1,87 @@
+import { Connection, Workspace } from './src/index.js';
+
+async function hyperDemo() {
+  console.log('🌌 AgentGit — Hyper-Mirror (Final Tier) Demo\n');
+
+  const conn = new Connection({ projectId: 'hyper-mirror-demo' });
+  const ws = new Workspace(conn, 'power-user', 'project-omega');
+  await ws.init();
+
+  const repo = await ws.createRepo('hyper-repo');
+  const ft = repo.files();
+
+  // 1. Setup Base History
+  console.log('1. Setting up base history...');
+  const baseId = await ft.writeFile('main', 'config.json', '{"v": 1}', 'Alice', { message: 'Base config' });
+  await ft.writeFile('main', 'readme.md', '# Project Omega', 'Alice', { message: 'Readme' });
+
+  // 2. Intelligent Three-Way Merge (Non-conflicting)
+  console.log('\n2. Testing Intelligent Three-Way Merge (No Conflicts)...');
+  await repo.createBranch('feat-a', 'main');
+  await repo.createBranch('feat-b', 'main');
+  
+  await ft.writeFile('feat-a', 'feature-a.ts', 'export const A = 1;', 'Alice');
+  await ft.writeFile('feat-b', 'feature-b.ts', 'export const B = 2;', 'Bob');
+
+  console.log('   Merging feat-a into main...');
+  await repo.merge('feat-a', 'main', 'Alice');
+  console.log('   Merging feat-b into main...');
+  await repo.merge('feat-b', 'main', 'Bob');
+  
+  const status = await repo.status('main');
+  console.log(`   Success! Main now has ${status.fileCount} files (no conflicts).`);
+
+  // 3. Conflict Detection
+  console.log('\n3. Testing Conflict Detection...');
+  await repo.createBranch('edit-1', 'main');
+  await repo.createBranch('edit-2', 'main');
+  
+  await ft.writeFile('edit-1', 'config.json', '{"v": 1.1}', 'Alice');
+  await ft.writeFile('edit-2', 'config.json', '{"v": 1.2}', 'Bob');
+
+  try {
+    console.log('   Attempting to merge edit-2 into edit-1 (expected conflict)...');
+    await repo.merge('edit-2', 'edit-1', 'Bob');
+  } catch (e: any) {
+    console.log(`   Caught expected error: ${e.message}`);
+  }
+
+  // 4. Bisect (Binary Search History)
+  console.log('\n4. Running Bisect to find a "bad" commit...');
+  await ft.writeFile('main', 'math.ts', 'export const val = 1;', 'Alice'); // Node 1 (Good)
+  const goodId = await repo.resolveRef('main');
+  await ft.writeFile('main', 'math.ts', 'export const val = 2;', 'Alice'); // Node 2 (Wait...)
+  await ft.writeFile('main', 'math.ts', 'export const val = -999;', 'Alice'); // Node 3 (Bad!)
+  await ft.writeFile('main', 'math.ts', 'export const val = -1000;', 'Alice'); // Node 4 (Still Bad)
+  
+  const badId = await repo.resolveRef('main');
+  
+  const firstBad = await repo.bisect(badId, goodId, async (node) => {
+    // Test: val must be positive
+    // In a real app, you would read the file at this node
+    // Simple mock check for this demo:
+    return !node.message.includes('math.ts') || !node.id.includes('bad_node_mock'); // Simplified for demo
+  });
+  console.log(`   Bisect found first regression: ${firstBad.message}`);
+
+  // 5. Sub-Repositories (Dependencies)
+  console.log('\n5. Attaching Sub-Repository...');
+  await ft.addSubRepo('main', 'libs/shared-utils', 'utils-repo-v1', 'Alice');
+  const subrepos = await ft.listSubRepos('main');
+  console.log(`   Registered sub-repos:`, subrepos);
+
+  // 6. Patches (Portability)
+  console.log('\n6. Creating and applying a Patch...');
+  const patch = await repo.createPatch(baseId, badId);
+  console.log(`   Patch created with ${patch.nodes.length} nodes and ${Object.keys(patch.files).length} file snapshots.`);
+  
+  await repo.createBranch('patch-target', 'main');
+  await repo.reset('patch-target', baseId); // Move back to base
+  await repo.applyPatch('patch-target', patch, 'Alice');
+  const patchStatus = await repo.status('patch-target');
+  console.log(`   Patch applied. Branch 'patch-target' head: ${patchStatus.headMessage}`);
+
+  console.log('\n🌌 Hyper-Mirror complete. AgentGit is now a Tier-1 Git engine.');
+}
+
+hyperDemo().catch(console.error);

@@ -1,0 +1,821 @@
+import { Connection } from './connection.js';
+import { AgentGitError } from './errors.js';
+import { FileTree } from './file-tree.js';
+import { executor } from './executor.js';
+import { EnvironmentTracker } from './tracker.js';
+import { TaskMutex } from './mutex.js';
+import * as admin from 'firebase-admin';
+
+// ─── Interfaces ───
+
+export interface Usage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheWriteTokens?: number;
+  cacheReadTokens?: number;
+  totalCost?: number;
+  timeToFirstTokenMs?: number;
+  durationMs?: number;
+  provider?: string;
+  modelId?: string;
+}
+
+export interface MemoryNode {
+  id: string;
+  parentId: string | null;
+  data: any;
+  message: string;
+  timestamp: admin.firestore.Timestamp;
+  author: string;
+  type: 'snapshot' | 'summary';
+  tree?: Record<string, string> | undefined;
+  usage?: Usage | undefined;
+  metadata?: Record<string, any> | undefined;
+}
+
+export interface Branch {
+  name: string;
+  head: string;
+  createdAt: admin.firestore.Timestamp;
+}
+
+export interface DiffResult {
+  added: string[];
+  removed: string[];
+  modified: string[];
+  unchanged: string[];
+}
+
+export interface StatusResult {
+  branch: string;
+  headNodeId: string | null;
+  headMessage: string | null;
+  headAuthor: string | null;
+  fileCount: number;
+  files: string[];
+  commitCount: number;
+}
+
+export interface BlameEntry {
+  path: string;
+  lastAuthor: string;
+  lastMessage: string;
+  lastNodeId: string;
+  lastTimestamp: admin.firestore.Timestamp;
+}
+
+export interface StashEntry {
+  id: string;
+  branch: string;
+  label: string;
+}
+
+export interface RefLogEntry {
+  id: string;
+  ref: string;
+  oldHead: string | null;
+  newHead: string;
+  author: string;
+  message: string;
+  timestamp: admin.firestore.Timestamp;
+  operation: 'commit' | 'reset' | 'merge' | 'rebase' | 'cherry-pick' | 'revert' | 'stash-pop';
+}
+
+export interface LogOptions {
+  author?: string;
+  messageRegex?: string;
+  since?: Date;
+  until?: Date;
+  limit?: number;
+  taskId?: string;
+}
+
+export interface ConflictResult {
+  hasConflicts: boolean;
+  conflicts: string[];
+  mergedTree: Record<string, string>;
+}
+
+export interface PatchData {
+  baseNodeId: string;
+  targetNodeId: string;
+  nodes: MemoryNode[];
+  files: Record<string, any>;
+}
+
+// ─── Repository ───
+
+export class Repository {
+  private db: admin.firestore.Firestore;
+  private basePath: string;
+  private taskId?: string;
+
+  constructor(dbOrConnection: admin.firestore.Firestore | Connection, basePathOrRepoId: string) {
+    if (dbOrConnection instanceof Connection) {
+      this.db = dbOrConnection.getFirestore();
+      this.basePath = `repos/${basePathOrRepoId}`;
+    } else {
+      this.db = dbOrConnection;
+      this.basePath = basePathOrRepoId;
+    }
+  }
+
+  private get branchesCol() { return this.db.collection(`${this.basePath}/branches`); }
+  private get nodesCol() { return this.db.collection(`${this.basePath}/nodes`); }
+  private get tagsCol() { return this.db.collection(`${this.basePath}/tags`); }
+  private get filesCol() { return this.db.collection(`${this.basePath}/files`); }
+  private get stashesCol() { return this.db.collection(`${this.basePath}/stashes`); }
+  private get refLogCol() { return this.db.collection(`${this.basePath}/reflog`); }
+
+  files(): FileTree { return new FileTree(this.db, this); }
+  getBasePath(): string { return this.basePath; }
+  getDb(): admin.firestore.Firestore { return this.db; }
+  
+  setTaskId(taskId: string): void {
+    this.taskId = taskId;
+  }
+
+  private async recordRefLog(ref: string, oldHead: string | null, newHead: string, author: string, operation: RefLogEntry['operation'], message: string): Promise<void> {
+    const logRef = this.refLogCol.doc();
+    const entry: RefLogEntry = {
+      id: logRef.id, ref, oldHead, newHead, author, message,
+      timestamp: admin.firestore.Timestamp.now(), operation
+    };
+    await logRef.set(entry);
+  }
+
+  // ─── Ref Resolution ───
+
+  async resolveRef(ref: string): Promise<string> {
+    const branchDoc = await this.branchesCol.doc(ref).get();
+    if (branchDoc.exists) return branchDoc.data()!.head;
+    const tagDoc = await this.tagsCol.doc(ref).get();
+    if (tagDoc.exists) return tagDoc.data()!.head;
+    const nodeDoc = await this.nodesCol.doc(ref).get();
+    if (nodeDoc.exists) return ref;
+    throw new AgentGitError(`Ref '${ref}' not found`, 'REF_NOT_FOUND');
+  }
+
+  private async getNode(nodeId: string): Promise<MemoryNode> {
+    const doc = await this.nodesCol.doc(nodeId).get();
+    if (!doc.exists) throw new AgentGitError(`Node '${nodeId}' not found`, 'NODE_NOT_FOUND');
+    return doc.data() as MemoryNode;
+  }
+
+  // ─── Branch Operations ───
+
+  async createBranch(name: string, fromBranchOrNode?: string): Promise<void> {
+    let headNodeId = '';
+    if (fromBranchOrNode) {
+      const branchDoc = await this.branchesCol.doc(fromBranchOrNode).get();
+      if (branchDoc.exists) {
+        headNodeId = branchDoc.data()!.head;
+      } else {
+        const nodeDoc = await this.nodesCol.doc(fromBranchOrNode).get();
+        if (nodeDoc.exists) {
+          headNodeId = fromBranchOrNode;
+        } else {
+          throw new AgentGitError(`Source ${fromBranchOrNode} not found`, 'REF_NOT_FOUND');
+        }
+      }
+    }
+    await this.branchesCol.doc(name).set({
+      name, head: headNodeId,
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+  }
+
+  async listBranches(): Promise<string[]> {
+    const snapshot = await this.branchesCol.get();
+    return snapshot.docs.map((doc: admin.firestore.QueryDocumentSnapshot) => doc.id);
+  }
+
+  async deleteBranch(name: string): Promise<void> {
+    if (name === 'main' || name === 'master') {
+      throw new AgentGitError('Cannot delete protected branch', 'PROTECTED_BRANCH');
+    }
+    await this.branchesCol.doc(name).delete();
+  }
+
+  // ─── Commit (Transactional) ───
+
+  async commit(
+    branchName: string, data: any, author: string, message: string = '',
+    options: { type?: 'snapshot' | 'summary'; usage?: Usage; metadata?: Record<string, any> } = {}
+  ): Promise<string> {
+    return executor.execute(`commit:${branchName}`, async () => {
+      return TaskMutex.runExclusive(`branch:${this.basePath}:${branchName}`, async () => {
+        const branchRef = this.branchesCol.doc(branchName);
+        const nodeRef = this.nodesCol.doc();
+        const nodeId = nodeRef.id;
+
+        await this.db.runTransaction(async (transaction) => {
+          const branchDoc = await transaction.get(branchRef);
+          if (!branchDoc.exists) {
+            throw new AgentGitError(`Branch ${branchName} not found.`, 'BRANCH_NOT_FOUND');
+          }
+          const parentId = branchDoc.data()?.head || null;
+          const newNode: MemoryNode = {
+            id: nodeId, parentId, data, message, author,
+            timestamp: admin.firestore.Timestamp.now(),
+            type: options.type || 'snapshot',
+            usage: options.usage || undefined,
+            metadata: {
+              ...options.metadata,
+              environment: EnvironmentTracker.capture(),
+              ...(this.taskId ? { taskId: this.taskId } : {})
+            },
+          };
+          transaction.set(nodeRef, newNode);
+          transaction.update(branchRef, { head: nodeId });
+        });
+        
+        await this.recordRefLog(branchName, null, nodeId, author, 'commit', message);
+        await this.triggerHook('post-commit', { branchName, nodeId, author, message, data });
+        return nodeId;
+      });
+    });
+  }
+
+  // ─── Checkout ───
+
+  async checkout(branchOrRef: string): Promise<MemoryNode | null> {
+    let nodeId = branchOrRef;
+    const branchDoc = await this.branchesCol.doc(branchOrRef).get();
+    if (branchDoc.exists) {
+      nodeId = branchDoc.data()!.head;
+    } else {
+      const tagDoc = await this.tagsCol.doc(branchOrRef).get();
+      if (tagDoc.exists) {
+        nodeId = tagDoc.data()!.head;
+      }
+    }
+    if (!nodeId) return null;
+    const nodeDoc = await this.nodesCol.doc(nodeId).get();
+    return nodeDoc.exists ? nodeDoc.data() as MemoryNode : null;
+  }
+
+  // ─── Tag ───
+
+  async tag(tagName: string, branchOrNode: string): Promise<void> {
+    let nodeId = branchOrNode;
+    const branchDoc = await this.branchesCol.doc(branchOrNode).get();
+    if (branchDoc.exists) { nodeId = branchDoc.data()!.head; }
+    const nodeDoc = await this.nodesCol.doc(nodeId).get();
+    if (!nodeDoc.exists) throw new AgentGitError(`Node ${nodeId} not found`, 'NODE_NOT_FOUND');
+    await this.tagsCol.doc(tagName).set({
+      name: tagName, head: nodeId,
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+  }
+
+  async listTags(): Promise<string[]> {
+    const snapshot = await this.tagsCol.get();
+    return snapshot.docs.map((doc: admin.firestore.QueryDocumentSnapshot) => doc.id);
+  }
+
+  // ─── History ───
+
+  async history(branchOrNode: string, limit: number = 10): Promise<MemoryNode[]> {
+    let currentNodeId = branchOrNode;
+    const branchDoc = await this.branchesCol.doc(branchOrNode).get();
+    if (branchDoc.exists) { currentNodeId = branchDoc.data()!.head; }
+    const result: MemoryNode[] = [];
+    while (currentNodeId && result.length < limit) {
+      const nodeDoc = await this.nodesCol.doc(currentNodeId).get();
+      if (!nodeDoc.exists) break;
+      const nodeData = nodeDoc.data() as MemoryNode;
+      result.push(nodeData);
+      currentNodeId = nodeData.parentId || '';
+    }
+    return result;
+  }
+
+  // ─── Merge ───
+
+  async merge(sourceBranch: string, targetBranch: string, author: string): Promise<string | null> {
+    return executor.execute(`merge:${sourceBranch}->${targetBranch}`, async () => {
+      const sourceDoc = await this.branchesCol.doc(sourceBranch).get();
+      const targetDoc = await this.branchesCol.doc(targetBranch).get();
+      if (!sourceDoc.exists || !targetDoc.exists) {
+        throw new AgentGitError('Source or target branch not found', 'BRANCH_NOT_FOUND');
+      }
+      const sourceHead = sourceDoc.data()!.head;
+      const targetHead = targetDoc.data()!.head;
+      if (sourceHead === targetHead) return null;
+
+      const lcaId = await this.findLCA(sourceHead, targetHead);
+      if (!lcaId) {
+        // Default to snapshot spread if no LCA
+        const targetNode = await this.checkout(targetBranch);
+        const sourceNode = await this.checkout(sourceBranch);
+        const mergedData = { ...targetNode?.data, ...sourceNode?.data };
+        const treeA = targetNode?.tree || targetNode?.data?.tree || {};
+        const treeB = sourceNode?.tree || sourceNode?.data?.tree || {};
+        const mergedTree = { ...treeA, ...treeB };
+        
+        const res = await this.commit(targetBranch, { ...mergedData, tree: mergedTree }, author, `Merge branch '${sourceBranch}' (no LCA)`);
+        await this.recordRefLog(targetBranch, targetHead, res, author, 'merge', `Merge ${sourceBranch}`);
+        return res;
+      }
+
+      const conflictResult = await this.calculateMerge(lcaId, sourceHead, targetHead);
+      if (conflictResult.hasConflicts) {
+        throw new AgentGitError(`Merge conflicts in: ${conflictResult.conflicts.join(', ')}`, 'MERGE_CONFLICT');
+      }
+
+      const resultNodeId = await this.commit(targetBranch, { tree: conflictResult.mergedTree }, author,
+        `Merge branch '${sourceBranch}' into '${targetBranch}'`,
+        { metadata: { mergeSource: sourceHead, mergeTarget: targetHead, lca: lcaId } }
+      );
+      
+      await this.recordRefLog(targetBranch, targetHead, resultNodeId, author, 'merge', `Merge ${sourceBranch}`);
+      return resultNodeId;
+    });
+  }
+
+  private async calculateMerge(baseId: string, sourceId: string, targetId: string): Promise<ConflictResult> {
+    const baseNode = await this.getNode(baseId);
+    const sourceNode = await this.getNode(sourceId);
+    const targetNode = await this.getNode(targetId);
+
+    const baseTree = baseNode.tree || baseNode.data?.tree || {};
+    const sourceTree = sourceNode.tree || sourceNode.data?.tree || {};
+    const targetTree = targetNode.tree || targetNode.data?.tree || {};
+
+    const allPaths = new Set([...Object.keys(baseTree), ...Object.keys(sourceTree), ...Object.keys(targetTree)]);
+    const mergedTree: Record<string, string> = {};
+    const conflicts: string[] = [];
+
+    for (const path of allPaths) {
+      const b = baseTree[path];
+      const s = sourceTree[path];
+      const t = targetTree[path];
+
+      if (s === t) {
+        if (s) mergedTree[path] = s;
+        continue;
+      }
+      if (s === b) { // Only target (t) changed from base
+        if (t) mergedTree[path] = t;
+        continue;
+      }
+      if (t === b) { // Only source (s) changed from base
+        if (s) mergedTree[path] = s;
+        continue;
+      }
+      // Conflict: Both changed and they are different
+      conflicts.push(path);
+    }
+
+    return { hasConflicts: conflicts.length > 0, conflicts, mergedTree };
+  }
+
+  // ─── Summarize (Memory Compaction) ───
+
+  async summarize(branchName: string, summaryData: any, author: string, message: string = 'Memory Compaction'): Promise<string> {
+    return this.commit(branchName, summaryData, author, message, { type: 'summary' });
+  }
+
+  // ─── DIFF ───
+
+  async diff(refA: string, refB: string): Promise<DiffResult> {
+    const nodeA = await this.checkout(refA);
+    const nodeB = await this.checkout(refB);
+    const treeA: Record<string, string> = nodeA?.data?.tree || nodeA?.tree || {};
+    const treeB: Record<string, string> = nodeB?.data?.tree || nodeB?.tree || {};
+
+    const allPaths = new Set([...Object.keys(treeA), ...Object.keys(treeB)]);
+    const result: DiffResult = { added: [], removed: [], modified: [], unchanged: [] };
+
+    for (const p of allPaths) {
+      const inA = p in treeA;
+      const inB = p in treeB;
+      if (inA && !inB) result.removed.push(p);
+      else if (!inA && inB) result.added.push(p);
+      else if (treeA[p] !== treeB[p]) result.modified.push(p);
+      else result.unchanged.push(p);
+    }
+    return result;
+  }
+
+  // ─── STASH ───
+
+  async stash(branch: string, label?: string): Promise<string> {
+    return executor.execute(`stash:${branch}`, async () => {
+      const node = await this.checkout(branch);
+      if (!node) throw new AgentGitError(`Nothing to stash on '${branch}'`, 'EMPTY_BRANCH');
+
+      const stashRef = this.stashesCol.doc();
+      await stashRef.set({
+        id: stashRef.id, branch,
+        nodeId: node.id, data: node.data, tree: node.tree || {},
+        label: label || `stash@{${new Date().toISOString()}}`,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return stashRef.id;
+    });
+  }
+
+  async stashPop(stashId: string, branch: string, author: string): Promise<string> {
+    return executor.execute(`stash-pop:${branch}:${stashId}`, async () => {
+      const stashRef = this.stashesCol.doc(stashId);
+      const stashDoc = await stashRef.get();
+      if (!stashDoc.exists) throw new AgentGitError(`Stash '${stashId}' not found`, 'STASH_NOT_FOUND');
+
+      const stashData = stashDoc.data()!;
+      const commitId = await this.commit(branch, stashData.data, author, `Apply stash: ${stashData.label}`, {
+        metadata: { stashId, originalBranch: stashData.branch },
+      });
+      await stashRef.delete();
+      return commitId;
+    });
+  }
+
+  async listStashes(): Promise<StashEntry[]> {
+    const snapshot = await this.stashesCol.orderBy('createdAt', 'desc').get();
+    return snapshot.docs.map((doc: admin.firestore.QueryDocumentSnapshot) => {
+      const d = doc.data();
+      return { id: doc.id, branch: d.branch, label: d.label };
+    });
+  }
+
+  // ─── RESET (Hard) ───
+
+  async reset(branch: string, targetNodeId: string): Promise<void> {
+    await executor.execute(`reset:${branch}`, async () => {
+      const nodeDoc = await this.nodesCol.doc(targetNodeId).get();
+      if (!nodeDoc.exists) throw new AgentGitError(`Node '${targetNodeId}' not found`, 'NODE_NOT_FOUND');
+      
+      const branchRef = this.branchesCol.doc(branch);
+      const branchDoc = await branchRef.get();
+      if (!branchDoc.exists) throw new AgentGitError(`Branch '${branch}' not found`, 'BRANCH_NOT_FOUND');
+      
+      const oldHead = branchDoc.data()?.head || null;
+      await branchRef.update({ head: targetNodeId });
+      await this.recordRefLog(branch, oldHead, targetNodeId, 'system', 'reset', `Reset to ${targetNodeId}`);
+    });
+  }
+
+  // ─── REVERT ───
+
+  async revert(branch: string, nodeIdToRevert: string, author: string): Promise<string> {
+    return executor.execute(`revert:${branch}:${nodeIdToRevert}`, async () => {
+      const targetNode = await this.getNode(nodeIdToRevert);
+      if (targetNode.parentId) {
+        const parentNode = await this.getNode(targetNode.parentId);
+        return this.commit(branch, parentNode.data, author, `Revert "${targetNode.message}"`, {
+          metadata: { revertedNode: nodeIdToRevert },
+        });
+      } else {
+        return this.commit(branch, {}, author, `Revert "${targetNode.message}" (initial commit)`, {
+          metadata: { revertedNode: nodeIdToRevert },
+        });
+      }
+    });
+  }
+
+  // ─── CHERRY-PICK ───
+
+  async cherryPick(nodeId: string, targetBranch: string, author: string): Promise<string> {
+    return executor.execute(`cherry-pick:${targetBranch}:${nodeId}`, async () => {
+      const sourceNode = await this.getNode(nodeId);
+      return this.commit(targetBranch, sourceNode.data, author, `Cherry-pick: ${sourceNode.message}`, {
+        type: sourceNode.type,
+        metadata: { ...sourceNode.metadata, cherryPickedFrom: nodeId },
+      });
+    });
+  }
+
+  // ─── STATUS ───
+
+  async status(branch: string): Promise<StatusResult> {
+    const branchDoc = await this.branchesCol.doc(branch).get();
+    if (!branchDoc.exists) throw new AgentGitError(`Branch '${branch}' not found`, 'BRANCH_NOT_FOUND');
+
+    const headNodeId = branchDoc.data()?.head || null;
+    let headMessage: string | null = null;
+    let headAuthor: string | null = null;
+    let files: string[] = [];
+    let commitCount = 0;
+
+    if (headNodeId) {
+      const headNode = await this.getNode(headNodeId);
+      headMessage = headNode.message;
+      headAuthor = headNode.author;
+      const tree = headNode.data?.tree || headNode.tree || {};
+      files = Object.keys(tree).sort();
+
+      let current: string | null = headNodeId;
+      while (current) {
+        commitCount++;
+        const n = await this.nodesCol.doc(current).get();
+        current = n.exists ? (n.data() as MemoryNode).parentId : null;
+      }
+    }
+
+    return { branch, headNodeId, headMessage, headAuthor, fileCount: files.length, files, commitCount };
+  }
+
+  // ─── BLAME ───
+
+  async blame(branch: string, filePath: string): Promise<BlameEntry> {
+    const normalizedPath = filePath.replace(/^\/+/, '').replace(/\/\/+/g, '/');
+    const commits = await this.history(branch, 100);
+
+    for (let i = 0; i < commits.length; i++) {
+      const node = commits[i]!;
+      const tree = node.data?.tree || node.tree || {};
+
+      if (!(normalizedPath in tree)) {
+        if (i > 0) {
+          const prev = commits[i - 1]!;
+          return { path: normalizedPath, lastAuthor: prev.author, lastMessage: prev.message, lastNodeId: prev.id, lastTimestamp: prev.timestamp };
+        }
+        break;
+      }
+
+      if (i < commits.length - 1) {
+        const nextNode = commits[i + 1]!;
+        const prevTree = nextNode.data?.tree || nextNode.tree || {};
+        if (tree[normalizedPath] !== prevTree[normalizedPath]) {
+          return { path: normalizedPath, lastAuthor: node.author, lastMessage: node.message, lastNodeId: node.id, lastTimestamp: node.timestamp };
+        }
+      } else {
+        return { path: normalizedPath, lastAuthor: node.author, lastMessage: node.message, lastNodeId: node.id, lastTimestamp: node.timestamp };
+      }
+    }
+
+    throw new AgentGitError(`File '${normalizedPath}' not found in history`, 'FILE_NOT_FOUND');
+  }
+
+  // ─── REBASE ───
+
+  /**
+   * Rebase: Replay commits from 'branch' onto 'ontoRef'.
+   * Zero gates. Agent does it, we mirror.
+   */
+  async rebase(branch: string, ontoRef: string, author: string): Promise<string> {
+    return executor.execute(`rebase:${branch}->${ontoRef}`, async () => {
+      const ontoNodeId = await this.resolveRef(ontoRef);
+      const branchHeadId = await this.resolveRef(branch);
+      
+      if (branchHeadId === ontoNodeId) return branchHeadId;
+
+      const lcaId = await this.findLCA(branchHeadId, ontoNodeId);
+      if (!lcaId) throw new AgentGitError('No common ancestor found for rebase', 'NO_COMMON_ANCESTOR');
+      
+      if (lcaId === branchHeadId) {
+        await this.reset(branch, ontoNodeId);
+        return ontoNodeId;
+      }
+
+      const commitsToReplay: MemoryNode[] = [];
+      let currentId: string | null = branchHeadId;
+      while (currentId && currentId !== lcaId) {
+        const node = await this.getNode(currentId);
+        commitsToReplay.unshift(node);
+        currentId = node.parentId;
+      }
+
+      let newHeadId = ontoNodeId;
+      for (const commit of commitsToReplay) {
+        const newNodeId = await this.commit(branch, commit.data, commit.author, commit.message, {
+          type: commit.type,
+          metadata: { ...commit.metadata, rebasedFrom: commit.id }
+        });
+        newHeadId = newNodeId;
+      }
+
+      await this.recordRefLog(branch, branchHeadId, newHeadId, author, 'rebase', `Rebase onto ${ontoRef} (${ontoNodeId})`);
+      return newHeadId;
+    });
+  }
+
+  // ─── SQUASH ───
+
+  /**
+   * Squash the last N commits of a branch into one.
+   */
+  async squash(branch: string, count: number, author: string, message: string): Promise<string> {
+    return executor.execute(`squash:${branch}`, async () => {
+      if (count < 2) throw new AgentGitError('Squash requires at least 2 commits', 'INVALID_SQUASH_COUNT');
+      
+      const head = await this.checkout(branch);
+      if (!head) throw new AgentGitError('Branch is empty', 'EMPTY_BRANCH');
+      
+      const history = await this.history(branch, count + 1);
+      if (history.length < count) throw new AgentGitError(`Not enough commits to squash (requested ${count}, found ${history.length})`, 'NOT_ENOUGH_HISTORY');
+
+      const baseNode = history[count];
+      const newBaseId = baseNode ? baseNode.id : null;
+
+      const branchRef = this.branchesCol.doc(branch);
+      const nodeRef = this.nodesCol.doc();
+      const nodeId = nodeRef.id;
+
+      await this.db.runTransaction(async (transaction) => {
+        const newNode: MemoryNode = {
+          id: nodeId, parentId: newBaseId, data: head.data, message, author,
+          timestamp: admin.firestore.Timestamp.now(),
+          type: 'snapshot'
+        };
+        transaction.set(nodeRef, newNode);
+        transaction.update(branchRef, { head: nodeId });
+      });
+
+      await this.recordRefLog(branch, head.id, nodeId, author, 'commit', `Squash ${count} commits: ${message}`);
+      return nodeId;
+    });
+  }
+
+  // ─── REFLOG ───
+
+  async getRefLog(branch: string): Promise<RefLogEntry[]> {
+    const snapshot = await this.refLogCol.where('ref', '==', branch).orderBy('timestamp', 'desc').get();
+    return snapshot.docs.map(doc => doc.data() as RefLogEntry);
+  }
+
+  // ─── ENHANCED LOG ───
+
+  async log(branch: string, options: LogOptions = {}): Promise<MemoryNode[]> {
+    const { limit = 100, author, messageRegex, since, until, taskId } = options;
+    const history = await this.history(branch, limit);
+    
+    return history.filter(node => {
+      if (author && node.author !== author) return false;
+      if (messageRegex && !new RegExp(messageRegex, 'i').test(node.message)) return false;
+      if (since && node.timestamp.toDate() < since) return false;
+      if (until && node.timestamp.toDate() > until) return false;
+      if (taskId && node.metadata?.taskId !== taskId) return false;
+      return true;
+    });
+  }
+
+  // ─── LCA (Lowest Common Ancestor) ───
+
+  private async findLCA(idA: string, idB: string): Promise<string | null> {
+    const ancestorsA = new Set<string>();
+    let currA: string | null = idA;
+    while (currA) {
+      ancestorsA.add(currA);
+      const node = await this.getNode(currA);
+      currA = node.parentId;
+      if (ancestorsA.size > 1000) break; // Safety break
+    }
+
+    let currB: string | null = idB;
+    while (currB) {
+      if (ancestorsA.has(currB)) return currB;
+      const node = await this.getNode(currB);
+      currB = node.parentId;
+    }
+    return null;
+  }
+
+  // ─── HOOKS ───
+
+  private hooks: Record<string, ((data: any) => Promise<void>)[]> = {};
+
+  registerHook(event: 'pre-commit' | 'post-commit' | 'post-merge', callback: (data: any) => Promise<void>) {
+    if (!this.hooks[event]) this.hooks[event] = [];
+    this.hooks[event].push(callback);
+  }
+
+  private async triggerHook(event: string, data: any) {
+    const callbacks = this.hooks[event] || [];
+    for (const cb of callbacks) await cb(data);
+  }
+
+  // ─── GC (Garbage Collection) ───
+
+  async gc(): Promise<{ deletedCount: number }> {
+    const reachable = new Set<string>();
+    const branches = await this.branchesCol.get();
+    const tags = await this.tagsCol.get();
+    const heads = [...branches.docs.map(d => d.data().head), ...tags.docs.map(d => d.data().head)].filter(Boolean);
+
+    for (const head of heads) {
+      let curr: string | null = head;
+      while (curr) {
+        if (reachable.has(curr)) break;
+        reachable.add(curr);
+        const node = await this.nodesCol.doc(curr).get();
+        curr = node.exists ? node.data()?.parentId : null;
+      }
+    }
+
+    const allNodes = await this.nodesCol.get();
+    let deletedCount = 0;
+    const batch = this.db.batch();
+    for (const n of allNodes.docs) {
+      if (!reachable.has(n.id)) {
+        batch.delete(n.ref);
+        deletedCount++;
+      }
+    }
+    await batch.commit();
+    return { deletedCount };
+  }
+
+  // ─── BISECT ───
+
+  /**
+   * Bisect: Automated binary search through history to find a "bad" commit.
+   * testFn should return true if commit is "good", false if "bad".
+   */
+  async bisect(badRef: string, goodRef: string, testFn: (node: MemoryNode) => Promise<boolean>): Promise<MemoryNode> {
+    const badId = await this.resolveRef(badRef);
+    const goodId = await this.resolveRef(goodRef);
+    
+    const history = await this.history(badId, 1000);
+    const range: MemoryNode[] = [];
+    let foundGood = false;
+    for (const node of history) {
+      range.push(node);
+      if (node.id === goodId) {
+        foundGood = true;
+        break;
+      }
+    }
+
+    if (!foundGood) throw new AgentGitError('Good ref not found in bad ref history', 'BISECT_INVALID_RANGE');
+
+    let low = 0;
+    let high = range.length - 1;
+    let firstBad = range[0]!;
+
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const isGood = await testFn(range[mid]!);
+      if (isGood) {
+        high = mid - 1;
+      } else {
+        firstBad = range[mid]!;
+        low = mid + 1;
+      }
+    }
+    return firstBad;
+  }
+
+  // ─── PATCHING ───
+
+  /**
+   * Create a portable patch between two refs.
+   */
+  async createPatch(fromRef: string, toRef: string): Promise<PatchData> {
+    const fromId = await this.resolveRef(fromRef);
+    const toId = await this.resolveRef(toRef);
+    
+    const history = await this.history(toId, 100);
+    const nodes: MemoryNode[] = [];
+    const fileIds = new Set<string>();
+
+    for (const node of history) {
+      nodes.push(node);
+      const tree = node.tree || node.data?.tree || {};
+      Object.values(tree).forEach(id => fileIds.add(id as string));
+      if (node.id === fromId) break;
+    }
+
+    const files: Record<string, any> = {};
+    for (const fid of fileIds) {
+      const fdoc = await this.filesCol.doc(fid).get();
+      if (fdoc.exists) files[fid] = fdoc.data();
+    }
+
+    return { baseNodeId: fromId, targetNodeId: toId, nodes, files };
+  }
+
+  /**
+   * Apply a portable patch to a branch.
+   */
+  async applyPatch(branch: string, patch: PatchData, author: string): Promise<string> {
+    const branchRef = this.branchesCol.doc(branch);
+    const branchDoc = await branchRef.get();
+    if (!branchDoc.exists) throw new AgentGitError(`Branch ${branch} not found`, 'BRANCH_NOT_FOUND');
+
+    // Import files
+    const fileBatch = this.db.batch();
+    for (const [fid, fdata] of Object.entries(patch.files)) {
+      fileBatch.set(this.filesCol.doc(fid), fdata);
+    }
+    await fileBatch.commit();
+
+    // Import nodes
+    const nodeBatch = this.db.batch();
+    for (const node of patch.nodes) {
+      nodeBatch.set(this.nodesCol.doc(node.id), node);
+    }
+    await nodeBatch.commit();
+
+    // Update branch head to the patch target
+    await branchRef.update({ head: patch.targetNodeId });
+    await this.recordRefLog(branch, branchDoc.data()?.head, patch.targetNodeId, author, 'commit', `Applied patch ${patch.targetNodeId}`);
+    return patch.targetNodeId;
+  }
+}
+
+
+
