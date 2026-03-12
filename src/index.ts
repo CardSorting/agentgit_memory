@@ -9,3 +9,4 @@ export * from './core/watcher.js';
 export * from './core/ignore.js';
 export * from './core/mcp.js';
 export * from './core/agent-context.js';
+export * from './core/embedding.js';

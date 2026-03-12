@@ -2,6 +2,7 @@ import admin from 'firebase-admin';
 import { Connection } from './connection.js';
 import { Workspace } from './workspace.js';
 import { AgentGitError } from './errors.js';
+import { EmbeddingService } from './embedding.js';
 
 export interface AgentProfile {
   agentId: string;
@@ -96,11 +97,13 @@ function cosineSimilarity(a: number[], b: number[]): number {
  */
 export class AgentContext {
   private db: admin.firestore.Firestore;
+  private embeddingService: EmbeddingService | null;
   readonly userId: string;
 
-  constructor(workspace: Workspace) {
+  constructor(workspace: Workspace, embeddingService?: EmbeddingService) {
     this.db = workspace['db']; // Using standard initialization pattern, assumes Workspace was passed
     this.userId = workspace.userId;
+    this.embeddingService = embeddingService || null;
   }
 
   /** Base path for the user silo */
@@ -147,6 +150,12 @@ export class AgentContext {
   ): Promise<string> {
     const kbRef = kbId === 'auto' ? this.kbCol.doc() : this.kbCol.doc(kbId);
     const edges = options.edges || [];
+
+    // Auto-embed if no embedding provided and service is available
+    let embedding = options.embedding || null;
+    if (!embedding && this.embeddingService?.isAvailable() && content.trim()) {
+      embedding = await this.embeddingService.embedText(content, 'RETRIEVAL_DOCUMENT');
+    }
     
     await kbRef.set({
       itemId: kbRef.id,
@@ -155,7 +164,7 @@ export class AgentContext {
       tags: options.tags || [],
       edges,
       inboundEdges: [],
-      embedding: options.embedding || null,
+      embedding,
       confidence: options.confidence ?? 1.0,
       expiresAt: options.expiresAt || null,
       metadata: options.metadata || {},
@@ -186,6 +195,12 @@ export class AgentContext {
     if (patch.embedding !== undefined) updatePayload.embedding = patch.embedding;
     if (patch.confidence !== undefined) updatePayload.confidence = patch.confidence;
     if (patch.metadata !== undefined) updatePayload.metadata = { ...existing.metadata, ...patch.metadata };
+
+    // Auto-re-embed if content changed and no explicit embedding provided
+    if (patch.content !== undefined && patch.embedding === undefined && this.embeddingService?.isAvailable()) {
+      const newEmbedding = await this.embeddingService.embedText(patch.content, 'RETRIEVAL_DOCUMENT');
+      if (newEmbedding) updatePayload.embedding = newEmbedding;
+    }
 
     // If edges changed, reconcile the bidirectional index
     if (patch.edges !== undefined) {
@@ -477,12 +492,52 @@ export class AgentContext {
     return { decayedCount };
   }
 
+  // ─── BATCH RE-EMBEDDING ───
+
+  /**
+   * Re-embed all knowledge nodes using the configured EmbeddingService.
+   * Useful for migration when upgrading embedding models.
+   */
+  async reembedAll(): Promise<{ embeddedCount: number; skippedCount: number }> {
+    if (!this.embeddingService?.isAvailable()) {
+      throw new AgentGitError('EmbeddingService is not available (no API key configured)', 'INVALID_ARGUMENT');
+    }
+
+    const snapshot = await this.kbCol.get();
+    let embeddedCount = 0;
+    let skippedCount = 0;
+
+    // Process in chunks to avoid overwhelming the API
+    const BATCH_SIZE = 10;
+    const docs = snapshot.docs;
+
+    for (let i = 0; i < docs.length; i += BATCH_SIZE) {
+      const chunk = docs.slice(i, i + BATCH_SIZE);
+      const texts = chunk.map(d => (d.data() as KnowledgeBaseItem).content);
+      const embeddings = await this.embeddingService.embedBatch(texts, 'RETRIEVAL_DOCUMENT');
+
+      const writeBatch = this.db.batch();
+      for (let j = 0; j < chunk.length; j++) {
+        const embedding = embeddings[j];
+        if (embedding) {
+          writeBatch.update(chunk[j]!.ref, { embedding });
+          embeddedCount++;
+        } else {
+          skippedCount++;
+        }
+      }
+      await writeBatch.commit();
+    }
+
+    return { embeddedCount, skippedCount };
+  }
+
   // ─── SEARCH (Enhanced with Cosine Similarity) ───
 
   /**
    * Search knowledge graph nodes.
-   * When a queryEmbedding is provided and candidates have embeddings,
-   * ranks by cosine similarity. Otherwise falls back to substring matching.
+   * Auto-embeds query if EmbeddingService is available and no queryEmbedding provided.
+   * When embeddings are present, ranks by cosine similarity. Otherwise falls back to substring matching.
    */
   async searchKnowledge(
     query: string, 
@@ -501,6 +556,11 @@ export class AgentContext {
 
     const snap = await q.orderBy('createdAt', 'desc').get();
     let candidates = snap.docs.map(d => d.data() as KnowledgeBaseItem);
+
+    // Auto-embed query if service available and no explicit embedding provided
+    if (!queryEmbedding && query.trim() && this.embeddingService?.isAvailable()) {
+      queryEmbedding = await this.embeddingService.embedText(query, 'RETRIEVAL_QUERY') || undefined;
+    }
 
     // If vector search is available, rank by cosine similarity
     if (queryEmbedding && queryEmbedding.length > 0) {

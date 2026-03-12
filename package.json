@@ -18,6 +18,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@google/genai": "^1.44.0",
     "@modelcontextprotocol/sdk": "^1.27.1",
     "@types/chokidar": "^1.7.5",
     "chokidar": "^5.0.0",

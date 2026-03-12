@@ -738,6 +738,64 @@ export class AgentGitMCP {
           }
         }
       );
+
+      // ─── EMBEDDING TOOLS ───
+
+      this.server.tool(
+        'agentgit_embed_knowledge',
+        'Force (re-)embed a specific knowledge node using Gemini Embedding 2. Updates the node\'s embedding vector in-place.',
+        {
+          kbId: z.string().describe('The Knowledge Base item ID to embed')
+        },
+        async (args) => {
+          try {
+            const node = await this.agentContext!.getKnowledge(args.kbId);
+            await this.agentContext!.updateKnowledge(args.kbId, { content: node.content });
+            const updated = await this.agentContext!.getKnowledge(args.kbId);
+            const dims = updated.embedding ? updated.embedding.length : 0;
+            return { content: [{ type: 'text', text: `Successfully embedded node ${args.kbId}. Vector dimensions: ${dims}` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_semantic_search',
+        'Search the knowledge graph by natural language. Auto-embeds the query using Gemini Embedding 2 and ranks results by cosine similarity.',
+        {
+          query: z.string().describe('Natural language search query'),
+          tags: z.string().optional().describe('Comma-separated tags to filter by'),
+          limit: z.number().optional().default(10).describe('Max results')
+        },
+        async (args) => {
+          try {
+            const tagsArray = args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined;
+            const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit);
+            const formatted = results.map(r => {
+              const embDims = r.embedding ? r.embedding.length : 0;
+              return `[${r.itemId}] (${r.type}) conf:${(r as any).confidence ?? 1.0} embed:${embDims}d tags:[${r.tags?.join(', ')}]\n${r.content}`;
+            }).join('\n\n');
+            return { content: [{ type: 'text', text: formatted || 'No results found.' }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_reembed_all',
+        'Batch re-embed all knowledge nodes using Gemini Embedding 2. Useful when migrating to a new embedding model.',
+        {},
+        async () => {
+          try {
+            const result = await this.agentContext!.reembedAll();
+            return { content: [{ type: 'text', text: `Batch re-embedding complete. Embedded: ${result.embeddedCount}, Skipped: ${result.skippedCount}` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
     }
   }
 

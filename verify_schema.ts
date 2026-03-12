@@ -2,11 +2,11 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
   process.env.FIRESTORE_EMULATOR_HOST = 'localhost:8080';
 }
 
-import { Connection, Workspace, AgentContext } from './src/index.js';
+import { Connection, Workspace, AgentContext, EmbeddingService } from './src/index.js';
 import admin from 'firebase-admin';
 
 async function verifySchema() {
-  console.log('🔍 AgentGit Schema Verifier — Phase 2.5: Advanced Knowledge Graph\n');
+  console.log('🔍 AgentGit Schema Verifier — Phase 3: Gemini Embedding 2 Integration\n');
   
   if (!admin.apps || !admin.apps.length) {
     admin.initializeApp({ projectId: 'agentgit-verification' });
@@ -37,8 +37,10 @@ async function verifySchema() {
   console.log(`   File written successfully. Subcollection size: ${fileDoc.size}`);
 
   // 3. Agent Context
-  console.log('\n3. Testing AgentContext...');
-  const ctx = new AgentContext(ws);
+  console.log('\n3. Testing AgentContext with EmbeddingService...');
+  const embeddingService = new EmbeddingService({ outputDimensionality: 768 });
+  console.log(`   EmbeddingService available: ${embeddingService.isAvailable()} (needs GEMINI_API_KEY env var)`);
+  const ctx = new AgentContext(ws, embeddingService);
   await ctx.registerAgent('agent001', 'TestBot', 'verifier', ['read', 'write']);
   const agentProfile = await ctx.getAgent('agent001');
   console.log(`   Agent registered: ${agentProfile.name} (${agentProfile.role})`);
@@ -204,6 +206,37 @@ async function verifySchema() {
     console.log(`   ✅ Node deletion: FAIL`);
   } catch (e) {
     console.log(`   ✅ Node deletion: PASS`);
+  }
+
+  // 13. Embedding Service Integration
+  console.log('\n13. Testing Embedding Service Integration...');
+  if (embeddingService.isAvailable()) {
+    // Live test with real Gemini API
+    const embTestId = await ctx.addKnowledge('emb-test', 'fact', 'The quick brown fox jumps over the lazy dog', {
+      tags: ['embedding-test'],
+      confidence: 1.0
+    });
+    const embNode = await ctx.getKnowledge(embTestId);
+    console.log(`   Auto-embedded on addKnowledge: ${embNode.embedding ? `YES (${embNode.embedding.length}d)` : 'NO'}`);
+    console.log(`   ✅ Auto-embed: ${embNode.embedding && embNode.embedding.length > 0 ? 'PASS' : 'FAIL'}`);
+
+    // Test search with auto-query-embedding
+    const semanticResults = await ctx.searchKnowledge('quick fox', ['embedding-test'], 5);
+    console.log(`   Semantic search results: ${semanticResults.length}`);
+    console.log(`   ✅ Semantic search: ${semanticResults.length > 0 ? 'PASS' : 'FAIL'}`);
+
+    // Clean up
+    await ctx.deleteKnowledge(embTestId);
+  } else {
+    console.log('   ⏭  Skipped live embedding tests (no GEMINI_API_KEY). Graceful degradation verified.');
+    
+    // Verify graceful degradation: addKnowledge should still work, just without embeddings
+    const fallbackId = await ctx.addKnowledge('fallback-test', 'fact', 'No embedding available', { tags: ['fallback'] });
+    const fallbackNode = await ctx.getKnowledge(fallbackId);
+    console.log(`   Fallback node created: ${!!fallbackNode}`);
+    console.log(`   Embedding is null (expected): ${fallbackNode.embedding === null}`);
+    console.log(`   ✅ Graceful degradation: ${fallbackNode.embedding === null ? 'PASS' : 'FAIL'}`);
+    await ctx.deleteKnowledge(fallbackId);
   }
 
   // Cleanup
