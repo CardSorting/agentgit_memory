@@ -102,6 +102,27 @@ const impact = await ctx.traverseGraph("auth-v1", {
 
 ---
 
+## 🎨 Practical Implementation Recipes
+
+How do you *actually* use AgentGit's graph intelligence in a real-world swarm? Here are the most powerful patterns:
+
+### 🧩 1. The "Impact Discovery" Pattern
+Before an agent touches a core module, it performs an **Inbound Traversal** to find all downstream consumers.
+- **Tactic**: `traverseGraph(targetId, { direction: 'inbound', edgeTypes: ['depends_on'] })`.
+- **Value**: Prevents accidental regressions in high-stakes refactoring.
+
+### 🚩 2. The "Consistency Guardrail" Pattern
+When an agent learns a new rule or makes a decision, it checks for existing contradictions in the network.
+- **Tactic**: `searchKnowledge(newFact)` + create a `contradicts` edge if an inconsistency exists.
+- **Value**: Establishes a "distributed consensus" among independent agents.
+
+### 🧬 3. The "Intelligent Onboarding" Pattern
+A new agent joining a project queries for high-centrality "Hub" nodes to build its mental model of the codebase.
+- **Tactic**: `getNodeCentrality(rootNodes)` + `extractSubgraph()` for the LLM context.
+- **Value**: Speeds up agent task readiness from hours to seconds.
+
+---
+
 ## ✅ Reliability & Scale
 - **Backend**: Native Google Cloud Firestore integration.
 - **Vector Search**: Zero-dependency, pure TypeScript cosine similarity for local-first reliability.

@@ -44,7 +44,32 @@ To prevent memory staleness and duplication:
 
 ---
 
-## 4. MCP Reference (Agent Tools)
+## 4. Implementation Recipes
+
+### Auto-Tagging & Taxonomy Strategy
+When adding knowledge, use a hierarchical tagging strategy to enable high-recall filtering:
+- `type:feature`: Core functionality descriptions.
+- `type:bug`: Root cause analysis and fixes.
+- `layer:api`: Specifically for interface definitions.
+- `status:deprecated`: Marking stale knowledge.
+
+### Conflict Flagging (Strategic Blocking)
+If an agent discovers a contradiction, it should explicitly link nodes with the `contradicts` type.
+```typescript
+await ctx.addKnowledge('conflict-001', 'rule', "This pattern is unsafe", {
+  edges: [{ targetId: 'unsafe-node-id', type: 'contradicts', weight: 1.0 }]
+});
+```
+This strategy prevents future agents from unknowingly repeating the same mistake.
+
+### Smart Context Injection
+Don't just dump the whole graph. Use `getTaskContext` to find the most relevant "bubble" of knowledge for the current objective.
+- **Strategy**: 2 hops at 0.7+ weight.
+- **Tactic**: Inject the resulting `KnowledgeBaseItem[]` directly into the system prompt's `## Context` section.
+
+---
+
+## 5. MCP Reference (Agent Tools)
 
 Agents interact with the graph via these primary tools:
 
