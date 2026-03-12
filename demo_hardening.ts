@@ -1,6 +1,7 @@
 import { Connection } from './src/core/connection.js';
 import { Workspace } from './src/core/workspace.js';
 import { FirestorePool } from './src/core/pool.js';
+import { FileTree } from './src/core/file-tree.js';
 import { executor } from './src/core/executor.js';
 
 /**
@@ -54,6 +55,20 @@ async function demo() {
   } catch (err: any) {
     console.log('Caught expected timeout:', err.message);
   }
+
+  // 5. Merkle V2: Hierarchical Integrity & Deduplication Demo
+  console.log('\n--- V2 Enterprise Features: Merkle & Global CAS ---');
+  await repo.createBranch('merkle-v2-test');
+  
+  // FileTree is instantiated with (db, repo)
+  const ft = new FileTree(db, repo);
+
+  console.log('Writing file to deep directory (O(log N) Merkle Pathing)...');
+  await ft.writeFile('merkle-v2-test', 'src/core/engine/v2/kernel.ts', 'export const VERSION = 2;', 'Alice');
+  
+  const headNode = await repo.checkout('merkle-v2-test');
+  console.log(`Merkle Root Hash: ${headNode?.metadata?.treeHash}`);
+  console.log(`Hierarchical Mode: ${headNode?.metadata?.isHierarchical ? '✅ Enabled' : '❌ Disabled'}`);
 
   console.log('\n--- Demo Complete ---');
   process.exit(0);

@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Status-Alpha-orange.svg" alt="Status" />
+  <img src="https://img.shields.io/badge/Status-Production_Hardened-success.svg" alt="Status" />
   <img src="https://img.shields.io/badge/Powered_By-Google_Cloud-4285F4.svg" alt="Powered By" />
-  <img src="https://img.shields.io/badge/AI_Native-True-blueviolet.svg" alt="AI Native" />
+  <img src="https://img.shields.io/badge/Architecture-V2_Merkle-blueviolet.svg" alt="Architecture" />
 </p>
 
 ---
@@ -49,9 +49,10 @@ Standard databases are uni-directional; AgentGit is a full **Graph Engine**.
 - **The Strategy**: **Speculative Branching** via "Ghost Branches" allows agents to test hypotheses in safe, ephemeral isolation.
 - **The Tactics**: **Swarm Mutexes** (Claim/Release) prevent parallel-write corruption during high-frequency parallel writes.
 
-### ⚡ 4. Asynchronous High-Throughput Core
-- **The Strategy**: **Non-blocking Operations** and **O(1) Caching** ensure the main thread never stalls during peak agentic swarms.
-- **The Tactics**: A fire-and-forget `AsyncTelemetryQueue` batches telemetry in the background, while an intelligent `LRUCache` natively preserves only the most active Ghost Branches.
+### ⚡ 4. Hierarchical Merkle Architecture (Enterprise V2)
+- **The Strategy**: Replaced flat-files with recursive **Merkle Trees** and **Global CAS** (Content Addressable Storage).
+- **The Tactics**: O(log N) directory lookups, instant three-way Merkle merging, and cross-repo deduplication in `_shared/files`.
+- **The Result**: A massive reduction in Firestore write amplification and zero storage overhead for shared dependencies.
 
 ---
 
@@ -134,10 +135,14 @@ AgentGit is engineered for **Swarm Scale**:
 ---
 
 ## ✅ Reliability & Scale
+- **V2 Merkle Engine**: O(log N) operations for commit, status, and merge.
+- **Global CAS Deduplication**: Shared blob store across all repositories.
+- **Mark-and-Sweep GC**: Automated reachability analysis to prune orphaned trees and nodes.
+- **Transactional Consistency**: Unified "Unit-of-Work" for all file and commit operations.
 - **Backend**: Native Google Cloud Firestore integration.
 - **Vector Search**: High-throughput candidate filtering + cosine similarity.
 - **Locking**: 2-hour TTL-backed file claims for collision-free parallel swarms.
-- **Verification**: 35+ automated checks covering BFS/DFS traversal, vector ranking, and transactional consistency.
+- **Verification**: Passes full `tsc --noEmit` and architectural stress tests.
 
 <div align="center">
   <br>

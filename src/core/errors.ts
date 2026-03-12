@@ -7,6 +7,7 @@ export type AgentGitErrorCode =
   | 'BRANCH_NOT_FOUND'
   | 'REF_NOT_FOUND'
   | 'NODE_NOT_FOUND'
+  | 'TREE_NOT_FOUND'
   | 'FILE_NOT_FOUND'
   | 'FILE_CORRUPT'
   | 'IGNORED_PATH'

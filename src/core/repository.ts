@@ -6,6 +6,7 @@ import { EnvironmentTracker, telemetryQueue } from './tracker.js';
 import { TaskMutex } from './mutex.js';
 import { LRUCache } from './lru-cache.js';
 import admin from 'firebase-admin';
+import * as crypto from 'node:crypto';
 
 // ─── Interfaces ───
 
@@ -31,10 +32,16 @@ export interface MemoryNode {
   timestamp: admin.firestore.Timestamp;
   author: string;
   type: 'snapshot' | 'summary' | 'diff';
-  tree?: Record<string, string> | undefined; // Full snapshot (for 'snapshot' type)
+  tree?: Record<string, string> | undefined; // Full snapshot (legacy or resolved)
   changes?: Record<string, string> | undefined; // Only changes (for 'diff' type)
   usage?: Usage | undefined;
-  metadata?: Record<string, any> | undefined;
+  metadata?: {
+    treeHash?: string;
+    isHierarchical?: boolean;
+    taskId?: string;
+    environment?: any;
+    [key: string]: any;
+  } | undefined;
 }
 
 export interface Branch {
@@ -100,6 +107,16 @@ export interface ConflictResult {
   mergedTree: Record<string, string>;
 }
 
+export interface TreeEntry {
+  type: 'blob' | 'tree' | 'subrepo';
+  hash: string;
+}
+
+export interface TreeSnapshot {
+  id: string;
+  entries: Record<string, TreeEntry>;
+}
+
 export interface PatchData {
   baseNodeId: string;
   targetNodeId: string;
@@ -128,12 +145,17 @@ export class Repository {
   private get nodesCol() { return this.db.collection(`${this.basePath}/nodes`); }
   private get tagsCol() { return this.db.collection(`${this.basePath}/tags`); }
   private get filesCol() { return this.db.collection(`${this.basePath}/files`); }
+  private get globalFilesCol() { return this.db.collection('_shared/files'); }
+  private get treesCol() { return this.db.collection(`${this.basePath}/trees`); }
   private get stashesCol() { return this.db.collection(`${this.basePath}/stashes`); }
   private get refLogCol() { return this.db.collection(`${this.basePath}/reflog`); }
+
+  public getGlobalFilesCol() { return this.globalFilesCol; }
 
   files(): FileTree { return new FileTree(this.db, this); }
   getBasePath(): string { return this.basePath; }
   getDb(): admin.firestore.Firestore { return this.db; }
+  getTreesCol() { return this.treesCol; }
 
   setTaskId(taskId: string): void {
     this.taskId = taskId;
@@ -231,35 +253,7 @@ export class Repository {
         const nodeId = nodeRef.id;
 
         await this.db.runTransaction(async (transaction) => {
-          const branchDoc = await transaction.get(branchRef);
-          if (!branchDoc.exists) {
-            throw new AgentGitError(`Branch ${branchName} not found.`, 'BRANCH_NOT_FOUND');
-          }
-          const parentId = branchDoc.data()?.head || null;
-
-          // Budget Guardrail: Check if task is over budget before allowing new writes
-          if (this.taskId && await EnvironmentTracker.isOverBudget(this.db, this.basePath, this.taskId)) {
-            throw new AgentGitError(`Task ${this.taskId} has exceeded its budget quota. Action blocked for economic safety.`, 'BUDGET_EXCEEDED');
-          }
-
-          const usage = options.usage ? {
-            ...options.usage,
-            totalCost: options.usage.totalCost || EnvironmentTracker.estimateCost(options.usage)
-          } : undefined;
-
-          const newNode: MemoryNode = {
-            id: nodeId, parentId, data, message, author,
-            timestamp: admin.firestore.Timestamp.now(),
-            type: options.type || 'snapshot',
-            usage,
-            metadata: {
-              ...options.metadata,
-              environment: EnvironmentTracker.capture(),
-              ...(this.taskId ? { taskId: this.taskId } : {})
-            },
-          };
-          transaction.set(nodeRef, newNode);
-          transaction.update(branchRef, { head: nodeId });
+          await this.commitInTransaction(transaction, branchName, nodeId, data, author, message, options);
         });
 
         // Fire-and-forget: enqueue telemetry + reflog + hooks as background tasks
@@ -310,6 +304,60 @@ export class Repository {
     });
   }
 
+  /**
+   * Internal logic for committing within an existing transaction.
+   * This allows external components (like FileTree) to batch file writes and commits together.
+   */
+  public async commitInTransaction(
+    transaction: admin.firestore.Transaction,
+    branchName: string,
+    nodeId: string,
+    data: any,
+    author: string,
+    message: string = '',
+    options: { type?: 'snapshot' | 'summary' | 'diff'; usage?: Usage; metadata?: Record<string, any> } = {}
+  ): Promise<void> {
+    const branchRef = this.branchesCol.doc(branchName);
+    const nodeRef = this.nodesCol.doc(nodeId);
+
+    const branchDoc = await transaction.get(branchRef);
+    if (!branchDoc.exists) {
+      throw new AgentGitError(`Branch ${branchName} not found.`, 'BRANCH_NOT_FOUND');
+    }
+    const parentId = branchDoc.data()?.head || null;
+
+    // Budget Guardrail
+    if (this.taskId && await EnvironmentTracker.isOverBudget(this.db, this.basePath, this.taskId)) {
+      throw new AgentGitError(`Task ${this.taskId} has exceeded its budget quota.`, 'BUDGET_EXCEEDED');
+    }
+
+    const usage = options.usage ? {
+      ...options.usage,
+      totalCost: options.usage.totalCost || EnvironmentTracker.estimateCost(options.usage)
+    } : undefined;
+
+    const newNode: MemoryNode = {
+      id: nodeId, parentId, data, message, author,
+      timestamp: admin.firestore.Timestamp.now(),
+      type: options.type || 'snapshot',
+      usage,
+      metadata: {
+        ...options.metadata,
+        environment: EnvironmentTracker.capture(),
+        ...(this.taskId ? { taskId: this.taskId } : {})
+      },
+    };
+    transaction.set(nodeRef, newNode);
+    transaction.update(branchRef, { head: nodeId });
+  }
+
+  /**
+   * Generates a new node ID without committing.
+   */
+  public generateNodeId(): string {
+    return this.nodesCol.doc().id;
+  }
+
   // ─── Checkout ───
 
   async checkout(branchOrRef: string): Promise<MemoryNode | null> {
@@ -328,8 +376,8 @@ export class Repository {
     if (!nodeDoc.exists) return null;
 
     const node = nodeDoc.data() as MemoryNode;
-    // Resolve full tree if this is a diff node
-    if (node.type === 'diff' && !node.tree) {
+    // Resolve full tree if this is a diff or hierarchical node
+    if (!node.tree || node.metadata?.isHierarchical) {
       node.tree = await this.resolveTree(node);
     }
     return node;
@@ -356,27 +404,92 @@ export class Repository {
   }
 
   /**
-   * Recursively resolves the full tree for a diff-based node.
-   * Uses an in-memory LRU cache to avoid redundant network lookups for ghost branches.
+   * Deterministic hash for a tree snapshot.
    */
-  private async resolveTree(node: MemoryNode): Promise<Record<string, string>> {
+  private treeHash(entries: Record<string, TreeEntry>): string {
+    const sortedKeys = Object.keys(entries).sort();
+    const hash = crypto.createHash('sha256');
+    for (const key of sortedKeys) {
+      const entry = entries[key]!;
+      hash.update(`${key}:${entry.type}:${entry.hash}`);
+    }
+    return hash.digest('hex');
+  }
+
+  /**
+   * Writes a tree snapshot to the CAS trees collection.
+   */
+  public async writeTree(transaction: admin.firestore.Transaction, entries: Record<string, TreeEntry>): Promise<string> {
+    const hash = this.treeHash(entries);
+    const docRef = this.treesCol.doc(hash);
+    const snap = await transaction.get(docRef);
+    if (!snap.exists) {
+      transaction.set(docRef, { id: hash, entries });
+    }
+    return hash;
+  }
+
+  /**
+   * Reads a tree snapshot by hash.
+   */
+  public async readTree(hash: string): Promise<TreeSnapshot> {
+    const doc = await this.treesCol.doc(hash).get();
+    if (!doc.exists) throw new AgentGitError(`Tree ${hash} not found`, 'TREE_NOT_FOUND');
+    return doc.data() as TreeSnapshot;
+  }
+
+  /**
+   * Non-transactional tree resolver for traversal.
+   */
+  public async getTree(hash: string): Promise<Record<string, TreeEntry>> {
+    const snap = await this.readTree(hash);
+    return snap.entries;
+  }
+
+  /**
+   * Recursively resolves the full tree for a diff-based node.
+   * Now updated to support Hierarchical Merkle Trees.
+   */
+  public async resolveTree(node: MemoryNode): Promise<Record<string, string>> {
     const cached = this.treeCache.get(node.id);
     if (cached) return cached;
 
-    if (node.tree) {
+    // If it's a legacy flat tree, return it
+    if (node.tree && !node.metadata?.isHierarchical) {
       this.treeCache.set(node.id, node.tree);
       return node.tree;
     }
+
+    // Resolve hierarchical tree to flat map for backward compatibility with existing LLM tools
+    if (node.metadata?.treeHash) {
+      const flatTree: Record<string, string> = {};
+      await this.flattenTree(node.metadata.treeHash, '', flatTree);
+      this.treeCache.set(node.id, flatTree);
+      return flatTree;
+    }
+
     if (!node.parentId) return node.changes || {};
 
     const parent = await this.checkout(node.parentId);
     const parentTree = parent?.tree || {};
     const resolved = { ...parentTree, ...node.changes };
 
-    // Cache the resolved tree for future checkouts/traversals
     this.treeCache.set(node.id, resolved);
-
     return resolved;
+  }
+
+  private async flattenTree(hash: string, prefix: string, result: Record<string, string>): Promise<void> {
+    const entries = await this.getTree(hash);
+    for (const [name, entry] of Object.entries(entries)) {
+      const key = prefix ? `${prefix}/${name}` : name;
+      if (entry.type === 'blob') {
+        result[key] = entry.hash;
+      } else if (entry.type === 'tree') {
+        await this.flattenTree(entry.hash, key, result);
+      } else if (entry.type === 'subrepo') {
+        result[key] = `REPO:${entry.hash}`;
+      }
+    }
   }
 
   // ─── Tag ───
@@ -449,14 +562,44 @@ export class Repository {
         return res;
       }
 
-      const conflictResult = await this.calculateMerge(lcaId, sourceHead, targetHead);
-      if (conflictResult.hasConflicts) {
-        throw new AgentGitError(`Merge conflicts in: ${conflictResult.conflicts.join(', ')}`, 'MERGE_CONFLICT', conflictResult.conflicts);
+      let conflictResult: ConflictResult;
+      let newTreeHash: string | undefined;
+
+      const sourceNode = await this.checkout(sourceHead);
+      const targetNode = await this.checkout(targetHead);
+      const baseNode = await this.checkout(lcaId);
+
+      if (sourceNode?.metadata?.isHierarchical && targetNode?.metadata?.isHierarchical && baseNode?.metadata?.isHierarchical) {
+        // High-Performance Hierarchical Merge
+        const result = await this.db.runTransaction(async (transaction) => {
+          return this.mergeTrees(transaction, baseNode.metadata!.treeHash!, sourceNode.metadata!.treeHash!, targetNode.metadata!.treeHash!);
+        });
+        
+        if (result.conflicts.length > 0) {
+          throw new AgentGitError(`Merge conflicts in: ${result.conflicts.join(', ')}`, 'MERGE_CONFLICT', result.conflicts);
+        }
+        newTreeHash = result.hash;
+        const mergedTree: Record<string, string> = {};
+        await this.flattenTree(newTreeHash, '', mergedTree);
+        conflictResult = { hasConflicts: false, conflicts: [], mergedTree };
+      } else {
+        // Fallback to Flat Merge
+        conflictResult = await this.calculateMerge(lcaId, sourceHead, targetHead);
+        if (conflictResult.hasConflicts) {
+          throw new AgentGitError(`Merge conflicts in: ${conflictResult.conflicts.join(', ')}`, 'MERGE_CONFLICT', conflictResult.conflicts);
+        }
       }
 
-      const resultNodeId = await this.commit(targetBranch, { tree: conflictResult.mergedTree }, author,
+      const resultNodeId = await this.commit(targetBranch, conflictResult.mergedTree, author,
         `Merge branch '${sourceBranch}' into '${targetBranch}'`,
-        { metadata: { mergeSource: sourceHead, mergeTarget: targetHead, lca: lcaId } }
+        { 
+          metadata: { 
+            mergeSource: sourceHead, 
+            mergeTarget: targetHead, 
+            lca: lcaId,
+            ...(newTreeHash ? { treeHash: newTreeHash, isHierarchical: true } : {})
+          } 
+        }
       );
 
       await this.recordRefLog(targetBranch, targetHead, resultNodeId, author, 'merge', `Merge ${sourceBranch}`);
@@ -476,7 +619,7 @@ export class Repository {
     if (!lcaId) {
       // If no LCA, everything in source might be new
       const sourceNode = await this.getNode(sourceHead);
-      const sourceTree = sourceNode.tree || sourceNode.data?.tree || {};
+      const sourceTree = sourceNode.tree || await this.resolveTree(sourceNode);
       return {
         hasConflicts: false,
         conflicts: [],
@@ -488,12 +631,17 @@ export class Repository {
 
     const conflictResult = await this.calculateMerge(lcaId, sourceHead, targetHead);
     const sourceNode = await this.getNode(sourceHead);
-    const sourceTree = sourceNode.tree || sourceNode.data?.tree || {};
     const baseNode = await this.getNode(lcaId);
-    const baseTree = baseNode.tree || baseNode.data?.tree || {};
 
-    // Identify paths that changed in source relative to base
-    const affectedPaths = Object.keys(sourceTree).filter(p => sourceTree[p] !== baseTree[p]);
+    let affectedPaths: string[] = [];
+    if (sourceNode.metadata?.isHierarchical && baseNode.metadata?.isHierarchical) {
+       // O(log N) Affected Path detection via hash diffing
+       affectedPaths = await this.calculateAffectedPaths(baseNode.metadata.treeHash!, sourceNode.metadata.treeHash!);
+    } else {
+       const sourceTree = sourceNode.tree || await this.resolveTree(sourceNode);
+       const baseTree = baseNode.tree || await this.resolveTree(baseNode);
+       affectedPaths = Object.keys(sourceTree).filter(p => sourceTree[p] !== baseTree[p]);
+    }
 
     return {
       ...conflictResult,
@@ -502,14 +650,121 @@ export class Repository {
     };
   }
 
+  /**
+   * Recursively identifies paths that differ between two tree hashes.
+   */
+  private async calculateAffectedPaths(hashA: string, hashB: string, prefix: string = ''): Promise<string[]> {
+    if (hashA === hashB) return [];
+    
+    const entriesA = await this.getTree(hashA);
+    const entriesB = await this.getTree(hashB);
+    const allNames = new Set([...Object.keys(entriesA), ...Object.keys(entriesB)]);
+    const paths: string[] = [];
+
+    for (const name of allNames) {
+      const a = entriesA[name];
+      const b = entriesB[name];
+      const currentPath = prefix ? `${prefix}/${name}` : name;
+
+      if (!a && b) {
+        if (b.type === 'tree') {
+          const sub = await this.calculateAffectedPaths('', b.hash, currentPath);
+          paths.push(...sub);
+        } else {
+          paths.push(currentPath);
+        }
+      } else if (a && !b) {
+        paths.push(currentPath);
+      } else if (a && b && a.hash !== b.hash) {
+        if (a.type === 'tree' && b.type === 'tree') {
+          const sub = await this.calculateAffectedPaths(a.hash, b.hash, currentPath);
+          paths.push(...sub);
+        } else {
+          paths.push(currentPath);
+        }
+      }
+    }
+    return paths;
+  }
+
+  /**
+   * Performs a hierarchical three-way merge using Merkle hashes.
+   * Drastically faster for large trees as it skips unchanged sub-directories with O(1) comparison.
+   */
+  public async mergeTrees(
+    transaction: admin.firestore.Transaction,
+    baseHash: string | null,
+    sourceHash: string | null,
+    targetHash: string | null
+  ): Promise<{ hash: string; conflicts: string[] }> {
+    if (sourceHash === targetHash) return { hash: sourceHash!, conflicts: [] };
+    if (sourceHash === baseHash) return { hash: targetHash!, conflicts: [] };
+    if (targetHash === baseHash) return { hash: sourceHash!, conflicts: [] };
+
+    const baseEntries = baseHash ? (await transaction.get(this.treesCol.doc(baseHash))).data()?.entries || {} : {};
+    const sourceEntries = sourceHash ? (await transaction.get(this.treesCol.doc(sourceHash))).data()?.entries || {} : {};
+    const targetEntries = targetHash ? (await transaction.get(this.treesCol.doc(targetHash))).data()?.entries || {} : {};
+
+    const allNames = new Set([...Object.keys(baseEntries), ...Object.keys(sourceEntries), ...Object.keys(targetEntries)]);
+    const mergedEntries: Record<string, TreeEntry> = {};
+    let allConflicts: string[] = [];
+
+    for (const name of allNames) {
+      const b = baseEntries[name];
+      const s = sourceEntries[name];
+      const t = targetEntries[name];
+
+      if (s?.hash === t?.hash) {
+        if (s) mergedEntries[name] = s;
+        continue;
+      }
+      if (s?.hash === b?.hash) {
+        if (t) mergedEntries[name] = t;
+        continue;
+      }
+      if (t?.hash === b?.hash) {
+        if (s) mergedEntries[name] = s;
+        continue;
+      }
+
+      // Conflict candidate: Both changed and are different
+      if (s?.type === 'tree' && t?.type === 'tree') {
+        // Recursively merge sub-trees
+        const subResult = await this.mergeTrees(transaction, b?.hash || null, s.hash, t.hash);
+        mergedEntries[name] = { type: 'tree', hash: subResult.hash };
+        allConflicts = allConflicts.concat(subResult.conflicts.map(c => `${name}/${c}`));
+      } else {
+        // Blob vs Blob, Tree vs Blob, etc. -> Conflict
+        allConflicts.push(name);
+        // Fallback: take target (or source, but let's be consistent)
+        if (t) mergedEntries[name] = t;
+      }
+    }
+
+    const newHash = await this.writeTree(transaction, mergedEntries);
+    return { hash: newHash, conflicts: allConflicts };
+  }
+
   private async calculateMerge(baseId: string, sourceId: string, targetId: string): Promise<ConflictResult> {
     const baseNode = await this.getNode(baseId);
     const sourceNode = await this.getNode(sourceId);
     const targetNode = await this.getNode(targetId);
 
-    const baseTree = baseNode.tree || baseNode.data?.tree || {};
-    const sourceTree = sourceNode.tree || sourceNode.data?.tree || {};
-    const targetTree = targetNode.tree || targetNode.data?.tree || {};
+    // If all are hierarchical, we can do a Merkle-optimized conflict detection
+    if (baseNode.metadata?.isHierarchical && sourceNode.metadata?.isHierarchical && targetNode.metadata?.isHierarchical) {
+       const result = await this.db.runTransaction(async (transaction) => {
+         return this.mergeTrees(transaction, baseNode.metadata!.treeHash!, sourceNode.metadata!.treeHash!, targetNode.metadata!.treeHash!);
+       });
+       
+       // For simplicity and compatibility, we resolve the merged tree into a flat map.
+       const mergedTree: Record<string, string> = {};
+       await this.flattenTree(result.hash, '', mergedTree);
+       return { hasConflicts: result.conflicts.length > 0, conflicts: result.conflicts, mergedTree };
+    }
+
+    const baseTree = baseNode.tree || await this.resolveTree(baseNode);
+    const sourceTree = sourceNode.tree || await this.resolveTree(sourceNode);
+    const targetTree = targetNode.tree || await this.resolveTree(targetNode);
 
     const allPaths = new Set([...Object.keys(baseTree), ...Object.keys(sourceTree), ...Object.keys(targetTree)]);
     const mergedTree: Record<string, string> = {};
@@ -538,6 +793,7 @@ export class Repository {
 
     return { hasConflicts: conflicts.length > 0, conflicts, mergedTree };
   }
+
 
   // ─── Summarize (Memory Compaction) ───
 
@@ -641,6 +897,122 @@ export class Repository {
         });
       }
     });
+  }
+
+  // ─── Maintenance & GC ───
+
+  /**
+   * Performs an Enterprise-Grade Mark-and-Sweep Garbage Collection.
+   * 1. Vaporizes expired ephemeral Ghost Branches.
+   * 2. Prunes unreachable Nodes (Commit History).
+   * 3. Prunes unreachable Tree snapshots (Merkle Structure).
+   */
+  public async gc(): Promise<{ prunedNodes: number, prunedTrees: number, vaporizedBranches: number }> {
+    return executor.execute('gc', async () => {
+      // 1. Vaporize expired ephemeral Ghost Branches (older than 1 hour)
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+      const expiredBranches = await this.branchesCol
+        .where('isEphemeral', '==', true)
+        .where('createdAt', '<', admin.firestore.Timestamp.fromDate(oneHourAgo))
+        .get();
+
+      for (const doc of expiredBranches.docs) {
+        await doc.ref.delete();
+      }
+      if (expiredBranches.size > 0) this.clearTreeCache();
+
+      const reachableNodes = new Set<string>();
+      const reachableTrees = new Set<string>();
+      
+      // 2. Mark: Find all entry points (branches, tags, stashes, reflogs)
+      const [branches, tags, stashes, reflog] = await Promise.all([
+        this.branchesCol.get(),
+        this.tagsCol.get(),
+        this.stashesCol.get(),
+        this.refLogCol.get()
+      ]);
+
+      const heads = new Set<string>([
+        ...branches.docs.map(d => d.data().head),
+        ...tags.docs.map(d => d.data().head),
+        ...stashes.docs.map(d => d.data().nodeId),
+        ...reflog.docs.map(d => d.data().newHead),
+        ...reflog.docs.map(d => d.data().oldHead)
+      ].filter(Boolean));
+
+      // 3. Mark Reachable Nodes & Trees
+      for (const nodeId of heads) {
+        await this.markReachable(nodeId, reachableNodes, reachableTrees);
+      }
+
+      // 4. Sweep Nodes
+      const allNodes = await this.nodesCol.get();
+      let prunedNodes = 0;
+      let batch = this.db.batch();
+      let ops = 0;
+
+      for (const doc of allNodes.docs) {
+        if (!reachableNodes.has(doc.id)) {
+          batch.delete(doc.ref);
+          prunedNodes++;
+          if (++ops >= 400) { await batch.commit(); batch = this.db.batch(); ops = 0; }
+        }
+      }
+      if (ops > 0) await batch.commit();
+
+      // 5. Sweep Trees
+      const allTrees = await this.treesCol.get();
+      let prunedTrees = 0;
+      batch = this.db.batch();
+      ops = 0;
+
+      for (const doc of allTrees.docs) {
+        if (!reachableTrees.has(doc.id)) {
+          batch.delete(doc.ref);
+          prunedTrees++;
+          if (++ops >= 400) { await batch.commit(); batch = this.db.batch(); ops = 0; }
+        }
+      }
+      if (ops > 0) await batch.commit();
+
+      return { 
+        prunedNodes, 
+        prunedTrees, 
+        vaporizedBranches: expiredBranches.size 
+      };
+    });
+  }
+
+  private async markReachable(nodeId: string, visitedNodes: Set<string>, visitedTrees: Set<string>): Promise<void> {
+    if (visitedNodes.has(nodeId)) return;
+    visitedNodes.add(nodeId);
+
+    const node = await this.getNode(nodeId);
+    if (!node) return;
+
+    if (node.metadata?.treeHash) {
+      await this.markTreeReachable(node.metadata.treeHash, visitedTrees);
+    }
+    // Also mark legacy flat trees if present
+    if (node.tree && !node.metadata?.isHierarchical) {
+       // Files are stored in global CAS, we don't prune them yet
+    }
+
+    if (node.parentId) {
+      await this.markReachable(node.parentId, visitedNodes, visitedTrees);
+    }
+  }
+
+  private async markTreeReachable(treeHash: string, visitedTrees: Set<string>): Promise<void> {
+    if (visitedTrees.has(treeHash)) return;
+    visitedTrees.add(treeHash);
+
+    const entries = await this.getTree(treeHash);
+    for (const entry of Object.values(entries)) {
+      if (entry.type === 'tree') {
+        await this.markTreeReachable(entry.hash, visitedTrees);
+      }
+    }
   }
 
   // ─── CHERRY-PICK ───
@@ -857,74 +1229,6 @@ export class Repository {
     for (const cb of callbacks) await cb(data);
   }
 
-  // ─── GC (Garbage Collection) ───
-
-  async gc(): Promise<{ deletedCount: number }> {
-    // 1. Vaporize expired ephemeral Ghost Branches (older than 1 hour)
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-    const expiredBranches = await this.branchesCol
-      .where('isEphemeral', '==', true)
-      .where('createdAt', '<', admin.firestore.Timestamp.fromDate(oneHourAgo))
-      .get();
-
-    for (const doc of expiredBranches.docs) {
-      await doc.ref.delete();
-    }
-
-    // If we vaporized branches, prune tree cache to avoid memory leaks of dead ghosts
-    if (expiredBranches.size > 0) {
-      this.clearTreeCache();
-    }
-
-    const reachable = new Set<string>();
-    const branches = await this.branchesCol.get();
-    const tags = await this.tagsCol.get();
-    const stashes = await this.stashesCol.get();
-    const reflog = await this.refLogCol.get();
-
-    const heads = [
-      ...branches.docs.map(d => d.data().head),
-      ...tags.docs.map(d => d.data().head),
-      ...stashes.docs.map(d => d.data().nodeId),
-      ...reflog.docs.map(d => d.data().newHead),
-      ...reflog.docs.map(d => d.data().oldHead)
-    ].filter(Boolean);
-
-    for (const head of heads) {
-      let curr: string | null = head;
-      while (curr) {
-        if (reachable.has(curr)) break;
-        reachable.add(curr);
-        const node = await this.nodesCol.doc(curr).get();
-        curr = node.exists ? node.data()?.parentId : null;
-      }
-    }
-
-    const allNodes = await this.nodesCol.get();
-    let deletedCount = 0;
-    const CHUNK_SIZE = 400; // Firestore limit is 500, we play safe
-    let currentBatch = this.db.batch();
-    let opsCount = 0;
-
-    for (const n of allNodes.docs) {
-      if (!reachable.has(n.id)) {
-        currentBatch.delete(n.ref);
-        deletedCount++;
-        opsCount++;
-
-        if (opsCount >= CHUNK_SIZE) {
-          await currentBatch.commit();
-          currentBatch = this.db.batch();
-          opsCount = 0;
-        }
-      }
-    }
-
-    if (opsCount > 0) {
-      await currentBatch.commit();
-    }
-    return { deletedCount };
-  }
 
   // ─── BISECT ───
 

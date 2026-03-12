@@ -146,7 +146,7 @@ export class Workspace {
       throw new AgentGitError(`Repository '${repoId}' not found`, 'REPO_NOT_FOUND');
     }
     // Delete subcollections with chunked batching
-    const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes'];
+    const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes', 'trees'];
     const CHUNK_SIZE = 400;
 
     for (const sub of subcollections) {
@@ -192,7 +192,7 @@ export class Workspace {
       });
 
       // Copy all subcollections with chunked batching
-      const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes'];
+      const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes', 'trees'];
       const CHUNK_SIZE = 400;
 
       for (const sub of subcollections) {
@@ -229,66 +229,89 @@ export class Workspace {
     await executor.execute(`repo:push:${localRepoId}:${branch}`, async () => {
       const localRepo = await this.getRepo(localRepoId);
       const remoteRepo = await remoteWs.getRepo(remoteRepoId);
-      
       const localHead = await localRepo.resolveRef(branch);
-      
-      // Deep copy nodes AND files from local to remote that are missing
       const history = await localRepo.history(branch, 100);
+
       const remoteDb = remoteRepo.getDb();
-      const remoteNodesCol = remoteDb.collection(`${remoteRepo.getBasePath()}/nodes`);
-      const remoteFilesCol = remoteDb.collection(`${remoteRepo.getBasePath()}/files`);
+      const remoteBasePath = remoteRepo.getBasePath();
+      const remoteNodesCol = remoteDb.collection(`${remoteBasePath}/nodes`);
+      const remoteTreesCol = remoteDb.collection(`${remoteBasePath}/trees`);
+      
+      // Global CAS paths
+      const localSharedFiles = this.db.collection(`${this.userBasePath}/_shared/files`);
+      const remoteSharedFiles = remoteDb.collection(`${remoteWs.userBasePath}/_shared/files`);
 
-      // Collect all file IDs in the history to sync
-      const fileIdsToSync = new Set<string>();
-      const nodesToSync: any[] = [];
+      const nodesToSync = history;
+      const treeHashesToSync = new Set<string>();
+      const blobsToSync = new Set<string>();
 
-      for (const node of history) {
-        nodesToSync.push(node);
-        const tree = node.tree || node.data?.tree || {};
-        Object.values(tree).forEach(fid => fileIdsToSync.add(fid as string));
-      }
-
-      // Sync Nodes
-      const CHUNK_SIZE = 400;
-      let i = 0;
-      while (i < nodesToSync.length) {
-        const batch = remoteDb.batch();
-        const chunk = nodesToSync.slice(i, i + CHUNK_SIZE);
-        for (const node of chunk) {
-          batch.set(remoteNodesCol.doc(node.id), node);
+      // 1. Collect all Merkle nodes and Blobs
+      for (const node of nodesToSync) {
+        if (node.metadata?.isHierarchical && node.metadata.treeHash) {
+          await this._collectMerkleAssets(node.metadata.treeHash, treeHashesToSync, blobsToSync, localRepo.getBasePath());
+        } else {
+          // Fallback: collect from old flat tree if present
+          const tree = node.tree || node.data?.tree || {};
+          Object.values(tree).forEach(h => blobsToSync.add(h as string));
         }
-        await batch.commit();
-        i += CHUNK_SIZE;
       }
 
-      // Sync Files (Blobs)
-      const fileIdsArray = Array.from(fileIdsToSync);
-      let j = 0;
-      while (j < fileIdsArray.length) {
-        const batch = remoteDb.batch();
-        const chunk = fileIdsArray.slice(j, j + CHUNK_SIZE);
-        for (const fid of chunk) {
-          const fileDoc = await localRepo.getDb().doc(`${localRepo.getBasePath()}/files/${fid}`).get();
-          if (fileDoc.exists) {
-            batch.set(remoteFilesCol.doc(fid), fileDoc.data()!);
-          }
-        }
-        await batch.commit();
-        j += CHUNK_SIZE;
+      // 2. Sync Nodes (Transactional Batching)
+      await this._syncCollection(nodesToSync, remoteNodesCol, remoteDb);
+
+      // 3. Sync Trees
+      const treesToSync = await Promise.all(Array.from(treeHashesToSync).map(async h => {
+        const snap = await this.db.doc(`${localRepo.getBasePath()}/trees/${h}`).get();
+        return { id: h, ...snap.data() };
+      }));
+      await this._syncCollection(treesToSync, remoteTreesCol, remoteDb);
+
+      // 4. Sync Blobs (Global CAS)
+      const isSameUser = this.userId === remoteWs.userId;
+      if (!isSameUser) {
+        const blobsData = await Promise.all(Array.from(blobsToSync).map(async h => {
+          const snap = await localSharedFiles.doc(h).get();
+          return snap.exists ? { id: h, ...snap.data() } : null;
+        }));
+        await this._syncCollection(blobsData.filter(b => b !== null), remoteSharedFiles, remoteDb);
       }
 
-      // Update remote branch head
-      const remoteBranches = remoteRepo.getDb().collection(`${remoteRepo.getBasePath()}/branches`);
-      const remoteBranchDoc = await remoteBranches.doc(branch).get();
-      if (remoteBranchDoc.exists) {
-        await remoteBranches.doc(branch).update({ head: localHead });
-      } else {
-        await remoteBranches.doc(branch).set({
-          name: branch, head: localHead,
-          createdAt: admin.firestore.FieldValue.serverTimestamp()
-        });
-      }
+      // 5. Update remote branch head
+      const remoteBranches = remoteDb.collection(`${remoteBasePath}/branches`);
+      await remoteBranches.doc(branch).set({
+        name: branch, head: localHead,
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
     });
+  }
+
+  private async _collectMerkleAssets(hash: string, treeHashes: Set<string>, blobs: Set<string>, repoPath: string): Promise<void> {
+    if (treeHashes.has(hash)) return;
+    treeHashes.add(hash);
+    
+    const treeDoc = await this.db.doc(`${repoPath}/trees/${hash}`).get();
+    if (!treeDoc.exists) return;
+    
+    const entries = treeDoc.data()?.entries || {};
+    for (const entry of Object.values(entries) as any[]) {
+      if (entry.type === 'tree') {
+        await this._collectMerkleAssets(entry.hash, treeHashes, blobs, repoPath);
+      } else if (entry.type === 'blob') {
+        blobs.add(entry.hash);
+      }
+    }
+  }
+
+  private async _syncCollection(items: any[], targetCol: admin.firestore.CollectionReference, targetDb: admin.firestore.Firestore): Promise<void> {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const batch = targetDb.batch();
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      for (const item of chunk) {
+        batch.set(targetCol.doc(item.id || item.itemId), item, { merge: true });
+      }
+      await batch.commit();
+    }
   }
 
   /**
@@ -311,7 +334,7 @@ export class Workspace {
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
 
-    const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes'];
+    const subcollections = ['branches', 'nodes', 'tags', 'files', 'reflog', 'stashes', 'trees'];
     const CHUNK_SIZE = 400;
 
     for (const sub of subcollections) {

@@ -860,7 +860,7 @@ export class AgentGitMCP {
 
       this.server.tool(
         'agentgit_simulate_merge',
-        'Speculative Execution: Forecast conflicts and blast radius by simulating a merge between two refs in memory.',
+        'Speculative Execution: High-performance Merkle-based conflict forecasting and blast radius analysis.',
         {
           source: z.string().describe('Source branch or ref'),
           target: z.string().describe('Target branch or ref')

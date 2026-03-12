@@ -96,6 +96,15 @@ async function hyperDemo() {
   const patchStatus = await repo.status('patch-target');
   console.log(`   Patch applied. Branch 'patch-target' head: ${patchStatus.headMessage}`);
 
+  // 7. V2 Enterprise Features (GC & Hierarchical Listing)
+  console.log('\n7. Testing V2 Enterprise Features (GC & Hierarchical Listing)...');
+  const dirEntries = await ft.listDirectory('main', 'libs');
+  console.log(`   Contents of 'libs/':`, dirEntries.map(e => `${e.name} (${e.type})`));
+
+  console.log('   Running Enterprise Garbage Collection...');
+  const gcResult = await repo.gc();
+  console.log(`   GC Complete: Pruned ${gcResult.prunedNodes} nodes and ${gcResult.prunedTrees} tree snapshots.`);
+
   console.log('\n🌌 Hyper-Mirror complete. AgentGit is now a Tier-1 Git engine.');
 }
 
