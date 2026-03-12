@@ -603,6 +603,27 @@ export class AgentGitMCP {
       );
 
       this.server.tool(
+        'agentgit_spawn_task',
+        'Initialize a new task for an agent. Complexity (1.0-10.0) scales the economic budget and context depth.',
+        {
+          taskId: z.string().describe('Unique Task ID'),
+          agentId: z.string().describe('Assignee Agent ID'),
+          description: z.string().describe('Detailed task objective'),
+          complexity: z.number().optional().default(1.0).describe('Complexity score (1.0 = Standard, 5.0 = Refactor, 10.0 = Migration)'),
+          linkedKnowledgeIds: z.string().optional().describe('Comma-separated Knowledge IDs relevant to this task')
+        },
+        async (args) => {
+          try {
+            const kbIds = args.linkedKnowledgeIds ? args.linkedKnowledgeIds.split(',').map(id => id.trim()) : [];
+            await this.agentContext!.spawnTask(args.taskId, args.agentId, args.description, args.complexity, kbIds);
+            return { content: [{ type: 'text', text: `Task '${args.taskId}' spawned successfully with complexity ${args.complexity}.` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
         'agentgit_get_task_context',
         'Generate a perfect contextual window for an agent working on a specific task, resolving the multi-hop graph of required knowledge automatically.',
         {
@@ -808,7 +829,11 @@ export class AgentGitMCP {
         async (args) => {
           try {
             const stats = await EnvironmentTracker.getStats(this.repo.getDb(), this.repo.getBasePath(), args.agentId, args.taskId);
-            const report = EnvironmentTracker.getReport(stats);
+            let budget = (EnvironmentTracker as any).DEFAULT_TASK_BUDGET; 
+            if (args.taskId) {
+              budget = await EnvironmentTracker.getTaskBudget(this.repo.getDb(), this.repo.getBasePath(), args.taskId);
+            }
+            const report = EnvironmentTracker.getReport(stats, budget);
             return { content: [{ type: 'text', text: report }] };
           } catch (e: any) {
             return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };

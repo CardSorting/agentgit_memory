@@ -27,7 +27,8 @@ export type AgentGitErrorCode =
   | 'LOCK_TIMEOUT'
   | 'FILE_LOCKED'
   | 'WATCHER_ALREADY_RUNNING'
-  | 'INVALID_ARGUMENT';
+  | 'INVALID_ARGUMENT'
+  | 'BUDGET_EXCEEDED';
 
 export class AgentGitError extends Error {
   constructor(

@@ -124,6 +124,7 @@ AgentGit is engineered for **Swarm Scale**:
 - **Pre-fetched Graph Traversal**: Millisecond-latency bidirectional reasoning via recursive level-order document fetches.
 - **Speculative Merge Drivers**: Conflict forecasting at the hypothetical level (zero write amplification).
 - **Ghost Branch Diff-Caching**: Rapid ephemeral tree reconstruction with in-memory LRU caching.
+- **Economic Guardrails**: O(1) real-time budget tracking and automated quota enforcement.
 
 ---
 

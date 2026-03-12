@@ -12,10 +12,13 @@ export interface EnvironmentMetadata {
 
 export class EnvironmentTracker {
   private static PRICING: Record<string, { input: number; output: number }> = {
-    'gpt-4o': { input: 0.005, output: 0.015 },
-    'claude-3-5-sonnet': { input: 0.003, output: 0.015 },
-    'default': { input: 0.01, output: 0.03 }
+    'tier-high': { input: 0.01, output: 0.03 },
+    'tier-medium': { input: 0.003, output: 0.015 },
+    'tier-low': { input: 0.0005, output: 0.0015 },
+    'default': { input: 0.002, output: 0.008 }
   };
+
+  private static DEFAULT_TASK_BUDGET = 5.0; // $5.00 default budget per task
 
   /**
    * Captures the current system and process environment metadata.
@@ -41,67 +44,130 @@ export class EnvironmentTracker {
   /**
    * Estimates cost for a given usage.
    */
-  static estimateCost(usage: { promptTokens: number; completionTokens: number; modelId?: string }): number {
-    const model = usage.modelId || 'default';
-    const rates = this.PRICING[model] || this.PRICING['default']!;
+  static estimateCost(usage: { promptTokens: number; completionTokens: number; modelId?: string; pricingTier?: string }): number {
+    const tier = usage.pricingTier || usage.modelId || 'default';
+    const rates = this.PRICING[tier] || this.PRICING['default']!;
     return (usage.promptTokens / 1000) * rates.input + (usage.completionTokens / 1000) * rates.output;
   }
 
   /**
-   * Persists usage data to the repository's telemetry collection.
+   * Persists usage data to the repository's telemetry collection and updates O(1) aggregates.
    */
   static async recordUsage(db: admin.firestore.Firestore, basePath: string, agentId: string, usage: { promptTokens: number; completionTokens: number; modelId?: string }, taskId?: string) {
     const telemetryCol = db.collection(`${basePath}/telemetry`);
+    const aggregateCol = db.collection(`${basePath}/telemetry_aggregates`);
     const cost = this.estimateCost(usage);
+    const tokens = usage.promptTokens + usage.completionTokens;
     
-    await telemetryCol.add({
+    // Batch the individual record and the aggregate increments
+    const batch = db.batch();
+    
+    // 1. Detailed Audit Record
+    const recordRef = telemetryCol.doc();
+    batch.set(recordRef, {
       agentId,
       taskId: taskId || null,
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
-      totalTokens: usage.promptTokens + usage.completionTokens,
+      totalTokens: tokens,
       modelId: usage.modelId || 'default',
       cost,
       timestamp: admin.firestore.FieldValue.serverTimestamp(),
       environment: this.capture()
     });
+
+    // 2. Global Aggregates
+    const globalRef = aggregateCol.doc('global');
+    batch.set(globalRef, {
+      totalCommits: admin.firestore.FieldValue.increment(1),
+      totalTokens: admin.firestore.FieldValue.increment(tokens),
+      totalCost: admin.firestore.FieldValue.increment(cost)
+    }, { merge: true });
+
+    // 3. Agent Aggregates
+    const agentRef = aggregateCol.doc(`agent_${agentId}`);
+    batch.set(agentRef, {
+      agentId,
+      totalCommits: admin.firestore.FieldValue.increment(1),
+      totalTokens: admin.firestore.FieldValue.increment(tokens),
+      totalCost: admin.firestore.FieldValue.increment(cost)
+    }, { merge: true });
+
+    // 4. Task Aggregates
+    if (taskId) {
+      const taskRef = aggregateCol.doc(`task_${taskId}`);
+      batch.set(taskRef, {
+        taskId,
+        totalCommits: admin.firestore.FieldValue.increment(1),
+        totalTokens: admin.firestore.FieldValue.increment(tokens),
+        totalCost: admin.firestore.FieldValue.increment(cost)
+      }, { merge: true });
+    }
+
+    await batch.commit();
   }
 
   /**
    * Retrieves aggregate telemetry stats.
+   * Optimized to read from pre-computed aggregate documents (O(1)).
    */
   static async getStats(db: admin.firestore.Firestore, basePath: string, agentId?: string, taskId?: string): Promise<{ totalCommits: number; totalTokens: number; totalCost: number }> {
-    let q: admin.firestore.Query = db.collection(`${basePath}/telemetry`);
-    if (agentId) q = q.where('agentId', '==', agentId);
-    if (taskId) q = q.where('taskId', '==', taskId);
-
-    const snap = await q.get();
-    let totalTokens = 0;
-    let totalCost = 0;
+    const aggregateCol = db.collection(`${basePath}/telemetry_aggregates`);
+    let docId = 'global';
     
-    snap.docs.forEach(doc => {
-      const data = doc.data();
-      totalTokens += data.totalTokens || 0;
-      totalCost += data.cost || 0;
-    });
+    if (taskId) docId = `task_${taskId}`;
+    else if (agentId) docId = `agent_${agentId}`;
 
+    const snap = await aggregateCol.doc(docId).get();
+    if (!snap.exists) {
+      return { totalCommits: 0, totalTokens: 0, totalCost: 0 };
+    }
+
+    const data = snap.data()!;
     return {
-      totalCommits: snap.size,
-      totalTokens,
-      totalCost
+      totalCommits: data.totalCommits || 0,
+      totalTokens: data.totalTokens || 0,
+      totalCost: data.totalCost || 0
     };
   }
 
   /**
-   * Generates a usage report string.
+   * Generates a usage report string with efficiency metrics and budget status.
    */
-  static getReport(stats: { totalCommits: number; totalTokens: number; totalCost: number }): string {
+  static getReport(stats: { totalCommits: number; totalTokens: number; totalCost: number }, budget: number = EnvironmentTracker.DEFAULT_TASK_BUDGET): string {
+    const status = stats.totalCost > budget ? '⚠️ OVER BUDGET' : '✅ WITHIN BUDGET';
+    const efficiency = stats.totalCommits > 0 ? (stats.totalTokens / stats.totalCommits).toFixed(0) : '0';
+    
     return `
 === AgentGit Usage Report ===
-Total Commits: ${stats.totalCommits}
-Total Tokens:  ${stats.totalTokens.toLocaleString()}
+Status:         ${status}
+Total Commits:  ${stats.totalCommits}
+Total Tokens:   ${stats.totalTokens.toLocaleString()}
 Estimated Cost: $${stats.totalCost.toFixed(4)}
+Budget Limit:   $${budget.toFixed(2)}
+-----------------------------
+Avg Tokens/Commit: ${efficiency}
 =============================
     `.trim();
+  }
+
+  /**
+   * Calculates the dynamic budget for a specific task based on its complexity.
+   */
+  static async getTaskBudget(db: admin.firestore.Firestore, basePath: string, taskId: string): Promise<number> {
+    const taskDoc = await db.collection(`${basePath}/tasks`).doc(taskId).get();
+    if (!taskDoc.exists) return this.DEFAULT_TASK_BUDGET;
+    const complexity = taskDoc.data()?.complexity || 1.0;
+    return this.DEFAULT_TASK_BUDGET * complexity;
+  }
+
+  /**
+   * Checks if a task has exceeded its budget.
+   * Now dynamic: Limit = DEFAULT_TASK_BUDGET * Task.Complexity
+   */
+  static async isOverBudget(db: admin.firestore.Firestore, basePath: string, taskId: string): Promise<boolean> {
+    const limit = await this.getTaskBudget(db, basePath, taskId);
+    const stats = await this.getStats(db, basePath, undefined, taskId);
+    return stats.totalCost > limit;
   }
 }

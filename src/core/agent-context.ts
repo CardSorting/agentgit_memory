@@ -46,6 +46,7 @@ export interface TaskItem {
   agentId: string;
   status: 'pending' | 'active' | 'completed' | 'failed';
   description: string;
+  complexity: number;            // Dynamic budget scaling factor (default 1.0)
   linkedKnowledgeIds?: string[];     // IDs of knowledge nodes explicitly relevant to this task
   result?: any;
   createdAt: admin.firestore.Timestamp;
@@ -710,13 +711,14 @@ export class AgentContext {
     return this.db.collection(`${this.basePath}/tasks`);
   }
 
-  async spawnTask(taskId: string, agentId: string, description: string, linkedKnowledgeIds?: string[]): Promise<void> {
+  async spawnTask(taskId: string, agentId: string, description: string, complexity: number = 1.0, linkedKnowledgeIds?: string[]): Promise<void> {
     const ref = this.tasksCol.doc(taskId);
     await ref.set({
       taskId,
       agentId,
       status: 'pending',
       description,
+      complexity,
       linkedKnowledgeIds: linkedKnowledgeIds || [],
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()

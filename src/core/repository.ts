@@ -19,6 +19,7 @@ export interface Usage {
   durationMs?: number;
   provider?: string;
   modelId?: string;
+  pricingTier?: 'tier-high' | 'tier-medium' | 'tier-low' | 'default';
 }
 
 export interface MemoryNode {
@@ -234,6 +235,12 @@ export class Repository {
             throw new AgentGitError(`Branch ${branchName} not found.`, 'BRANCH_NOT_FOUND');
           }
           const parentId = branchDoc.data()?.head || null;
+
+          // Budget Guardrail: Check if task is over budget before allowing new writes
+          if (this.taskId && await EnvironmentTracker.isOverBudget(this.db, this.basePath, this.taskId)) {
+            throw new AgentGitError(`Task ${this.taskId} has exceeded its budget quota. Action blocked for economic safety.`, 'BUDGET_EXCEEDED');
+          }
+
           const usage = options.usage ? {
             ...options.usage,
             totalCost: options.usage.totalCost || EnvironmentTracker.estimateCost(options.usage)
