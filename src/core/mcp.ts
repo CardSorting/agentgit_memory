@@ -3,7 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import type { Repository } from './repository.js';
 import type { AgentContext, TraversalFilter } from './agent-context.js';
-import { EnvironmentTracker } from './tracker.js';
+import { EnvironmentTracker, telemetryQueue } from './tracker.js';
 
 export class AgentGitMCP {
   private server: McpServer;
@@ -550,7 +550,7 @@ export class AgentGitMCP {
               queryEmbedding = JSON.parse(args.queryEmbeddingJson);
             }
             const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit, queryEmbedding);
-            const formatted = results.map(r => `[${r.itemId}] (${r.type}) conf:${(r as any).confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\n${r.content}`).join('\n\n');
+            const formatted = results.map((r: any) => `[${r.itemId}] (${r.type}) conf:${r.confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\n${r.content}`).join('\n\n');
             return { content: [{ type: 'text', text: formatted || 'No knowledge graph nodes found matching criteria.' }] };
           } catch (e: any) {
             return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
@@ -578,7 +578,7 @@ export class AgentGitMCP {
               filter.minWeight = args.minWeight;
             }
             const results = await this.agentContext!.traverseGraph(args.kbId, args.maxDepth, filter);
-            const formatted = results.map(r => `[${r.itemId}] (${r.type}) conf:${(r as any).confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\nOutbound: ${JSON.stringify(r.edges)}\nInbound: ${JSON.stringify((r as any).inboundEdges || [])}\n${r.content}`).join('\n\n');
+            const formatted = results.map((r: any) => `[${r.itemId}] (${r.type}) conf:${r.confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\nOutbound: ${JSON.stringify(r.edges)}\nInbound: ${JSON.stringify(r.inboundEdges || [])}\n${r.content}`).join('\n\n');
             return { content: [{ type: 'text', text: formatted || 'No connected edge nodes found.' }] };
           } catch (e: any) {
             return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
@@ -794,9 +794,9 @@ export class AgentGitMCP {
           try {
             const tagsArray = args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined;
             const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit);
-            const formatted = results.map(r => {
+            const formatted = results.map((r: any) => {
               const embDims = r.embedding ? r.embedding.length : 0;
-              return `[${r.itemId}] (${r.type}) conf:${(r as any).confidence ?? 1.0} embed:${embDims}d tags:[${r.tags?.join(', ')}]\n${r.content}`;
+              return `[${r.itemId}] (${r.type}) conf:${r.confidence ?? 1.0} embed:${embDims}d tags:[${r.tags?.join(', ')}]\n${r.content}`;
             }).join('\n\n');
             return { content: [{ type: 'text', text: formatted || 'No results found.' }] };
           } catch (e: any) {
@@ -850,7 +850,7 @@ export class AgentGitMCP {
         async (args) => {
           try {
             const hubs = await this.agentContext!.getGlobalCentrality(args.limit);
-            const formatted = hubs.map(h => `Node: ${h.kbId} | Centrality Score: ${h.score}`).join('\n');
+            const formatted = hubs.map((h: any) => `Node: ${h.kbId} | Centrality Score: ${h.score}`).join('\n');
             return { content: [{ type: 'text', text: formatted || 'No hubs discovered yet.' }] };
           } catch (e: any) {
             return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
@@ -882,6 +882,29 @@ Affected Paths: ${result.affectedPaths.join(', ') || 'None'}
         }
       );
     }
+
+    // ─── SYSTEM MAINTENANCE TOOLS ───
+    
+    this.server.tool(
+      'agentgit_cache_stats',
+      'View operations statistics for the in-memory LRU tree cache.',
+      {},
+      async () => {
+        const stats = this.repo.getTreeCacheStats();
+        return { content: [{ type: 'text', text: JSON.stringify(stats, null, 2) }] };
+      }
+    );
+
+    this.server.tool(
+      'agentgit_flush_telemetry',
+      'Force flush the async telemetry queue. Useful before shutting down the Agent context.',
+      {},
+      async () => {
+        const statsBefore = telemetryQueue.stats;
+        await telemetryQueue.drain();
+        return { content: [{ type: 'text', text: `Telemetry queue drained. Processed ${statsBefore.pending} pending items.` }] };
+      }
+    );
   }
 
   /**

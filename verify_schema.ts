@@ -173,7 +173,7 @@ async function verifySchema() {
 
   // 11. Intelligent Tasks & Context Generation
   console.log('\n11. Testing Task-Aware Contextual Fetching...');
-  await ctx.spawnTask('task-omega', 'agent001', 'Audit the authentication flow for refresh vulnerabilities', [edgeCaseId]);
+  await ctx.spawnTask('task-omega', 'agent001', 'Audit the authentication flow for refresh vulnerabilities', 1.0, [edgeCaseId]);
   
   const contextBundle = await ctx.getTaskContext('task-omega');
   console.log(`   Task Context Resolved:

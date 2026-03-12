@@ -2,8 +2,9 @@ import { Connection } from './connection.js';
 import { AgentGitError } from './errors.js';
 import { FileTree } from './file-tree.js';
 import { executor } from './executor.js';
-import { EnvironmentTracker } from './tracker.js';
+import { EnvironmentTracker, telemetryQueue } from './tracker.js';
 import { TaskMutex } from './mutex.js';
+import { LRUCache } from './lru-cache.js';
 import admin from 'firebase-admin';
 
 // ─── Interfaces ───
@@ -133,7 +134,7 @@ export class Repository {
   files(): FileTree { return new FileTree(this.db, this); }
   getBasePath(): string { return this.basePath; }
   getDb(): admin.firestore.Firestore { return this.db; }
-  
+
   setTaskId(taskId: string): void {
     this.taskId = taskId;
   }
@@ -260,17 +261,52 @@ export class Repository {
           transaction.set(nodeRef, newNode);
           transaction.update(branchRef, { head: nodeId });
         });
-        
-        // Persist telemetry: Background offload to minimize round-trip blocking
-        if (options.usage) {
-          EnvironmentTracker.recordUsage(this.db, this.basePath, author, options.usage, this.taskId)
-            .catch(err => console.error('Telemetry offload failed:', err));
-        }
 
-        await this.recordRefLog(branchName, null, nodeId, author, 'commit', message);
-        await this.triggerHook('post-commit', { branchName, nodeId, author, message, data });
+        // Fire-and-forget: enqueue telemetry + reflog + hooks as background tasks
+        this.enqueuePostCommitWork(branchName, nodeId, author, message, data, options);
+
         return nodeId;
       });
+    });
+  }
+
+  /**
+   * Offloads side-effects from the hot-path so commit returns near-instantly.
+   * Catches all errors internally so the backend doesn't crash on unhandled rejections.
+   */
+  private enqueuePostCommitWork(
+    branchName: string,
+    nodeId: string,
+    author: string,
+    message: string,
+    data: any,
+    options: { usage?: Usage } = {}
+  ) {
+    // 1. Offload Telemetry to memory queue (batched flush later)
+    if (options.usage) {
+      const usagePayload: any = {
+        promptTokens: options.usage.promptTokens,
+        completionTokens: options.usage.completionTokens
+      };
+      if (options.usage.modelId !== undefined) {
+        usagePayload.modelId = options.usage.modelId;
+      }
+      const payload: any = {
+        agentId: author,
+        usage: usagePayload
+      };
+      if (this.taskId !== undefined) {
+        payload.taskId = this.taskId;
+      }
+      telemetryQueue.enqueue(this.db, this.basePath, payload);
+    }
+
+    // 2. Background Reflog & Hooks
+    Promise.allSettled([
+      this.recordRefLog(branchName, null, nodeId, author, 'commit', message),
+      this.triggerHook('post-commit', { branchName, nodeId, author, message, data })
+    ]).catch(err => {
+      console.error(`[AgentGit] Background post-commit processing failed for ${nodeId}:`, err);
     });
   }
 
@@ -290,7 +326,7 @@ export class Repository {
     if (!nodeId) return null;
     const nodeDoc = await this.nodesCol.doc(nodeId).get();
     if (!nodeDoc.exists) return null;
-    
+
     const node = nodeDoc.data() as MemoryNode;
     // Resolve full tree if this is a diff node
     if (node.type === 'diff' && !node.tree) {
@@ -299,14 +335,34 @@ export class Repository {
     return node;
   }
 
-  private treeCache = new Map<string, Record<string, string>>();
+  private treeCache = new LRUCache<string, Record<string, string>>(512);
+
+  /**
+   * Exposes tree cache statistics for observability
+   */
+  getTreeCacheStats() {
+    return {
+      size: this.treeCache.size,
+      hits: this.treeCache.hits,
+      misses: this.treeCache.misses
+    };
+  }
+
+  /**
+   * Force clear the tree cache
+   */
+  clearTreeCache() {
+    this.treeCache.clear();
+  }
 
   /**
    * Recursively resolves the full tree for a diff-based node.
-   * Uses an in-memory cache to avoid redundant network lookups for ghost branches.
+   * Uses an in-memory LRU cache to avoid redundant network lookups for ghost branches.
    */
   private async resolveTree(node: MemoryNode): Promise<Record<string, string>> {
-    if (this.treeCache.has(node.id)) return this.treeCache.get(node.id)!;
+    const cached = this.treeCache.get(node.id);
+    if (cached) return cached;
+
     if (node.tree) {
       this.treeCache.set(node.id, node.tree);
       return node.tree;
@@ -316,11 +372,9 @@ export class Repository {
     const parent = await this.checkout(node.parentId);
     const parentTree = parent?.tree || {};
     const resolved = { ...parentTree, ...node.changes };
-    
+
     // Cache the resolved tree for future checkouts/traversals
     this.treeCache.set(node.id, resolved);
-    // Prune cache if it gets too large (simple LRU logic could be added)
-    if (this.treeCache.size > 500) this.treeCache.clear();
 
     return resolved;
   }
@@ -389,7 +443,7 @@ export class Repository {
         const treeA = targetNode?.tree || targetNode?.data?.tree || {};
         const treeB = sourceNode?.tree || sourceNode?.data?.tree || {};
         const mergedTree = { ...treeA, ...treeB };
-        
+
         const res = await this.commit(targetBranch, { ...mergedData, tree: mergedTree }, author, `Merge branch '${sourceBranch}' (no LCA)`);
         await this.recordRefLog(targetBranch, targetHead, res, author, 'merge', `Merge ${sourceBranch}`);
         return res;
@@ -404,7 +458,7 @@ export class Repository {
         `Merge branch '${sourceBranch}' into '${targetBranch}'`,
         { metadata: { mergeSource: sourceHead, mergeTarget: targetHead, lca: lcaId } }
       );
-      
+
       await this.recordRefLog(targetBranch, targetHead, resultNodeId, author, 'merge', `Merge ${sourceBranch}`);
       return resultNodeId;
     });
@@ -560,11 +614,11 @@ export class Repository {
     await executor.execute(`reset:${branch}`, async () => {
       const nodeDoc = await this.nodesCol.doc(targetNodeId).get();
       if (!nodeDoc.exists) throw new AgentGitError(`Node '${targetNodeId}' not found`, 'NODE_NOT_FOUND');
-      
+
       const branchRef = this.branchesCol.doc(branch);
       const branchDoc = await branchRef.get();
       if (!branchDoc.exists) throw new AgentGitError(`Branch '${branch}' not found`, 'BRANCH_NOT_FOUND');
-      
+
       const oldHead = branchDoc.data()?.head || null;
       await branchRef.update({ head: targetNodeId });
       await this.recordRefLog(branch, oldHead, targetNodeId, 'system', 'reset', `Reset to ${targetNodeId}`);
@@ -673,12 +727,12 @@ export class Repository {
     return executor.execute(`rebase:${branch}->${ontoRef}`, async () => {
       const ontoNodeId = await this.resolveRef(ontoRef);
       const branchHeadId = await this.resolveRef(branch);
-      
+
       if (branchHeadId === ontoNodeId) return branchHeadId;
 
       const lcaId = await this.findLCA(branchHeadId, ontoNodeId);
       if (!lcaId) throw new AgentGitError('No common ancestor found for rebase', 'NO_COMMON_ANCESTOR');
-      
+
       if (lcaId === branchHeadId) {
         await this.reset(branch, ontoNodeId);
         return ontoNodeId;
@@ -714,10 +768,10 @@ export class Repository {
   async squash(branch: string, count: number, author: string, message: string): Promise<string> {
     return executor.execute(`squash:${branch}`, async () => {
       if (count < 2) throw new AgentGitError('Squash requires at least 2 commits', 'INVALID_SQUASH_COUNT');
-      
+
       const head = await this.checkout(branch);
       if (!head) throw new AgentGitError('Branch is empty', 'EMPTY_BRANCH');
-      
+
       const history = await this.history(branch, count + 1);
       if (history.length < count) throw new AgentGitError(`Not enough commits to squash (requested ${count}, found ${history.length})`, 'NOT_ENOUGH_HISTORY');
 
@@ -757,7 +811,7 @@ export class Repository {
   async log(branch: string, options: LogOptions = {}): Promise<MemoryNode[]> {
     const { limit = 100, author, messageRegex, since, until, taskId } = options;
     const history = await this.history(branch, limit);
-    
+
     return history.filter(node => {
       if (author && node.author !== author) return false;
       if (messageRegex && !new RegExp(messageRegex, 'i').test(node.message)) return false;
@@ -812,9 +866,14 @@ export class Repository {
       .where('isEphemeral', '==', true)
       .where('createdAt', '<', admin.firestore.Timestamp.fromDate(oneHourAgo))
       .get();
-    
+
     for (const doc of expiredBranches.docs) {
       await doc.ref.delete();
+    }
+
+    // If we vaporized branches, prune tree cache to avoid memory leaks of dead ghosts
+    if (expiredBranches.size > 0) {
+      this.clearTreeCache();
     }
 
     const reachable = new Set<string>();
@@ -876,7 +935,7 @@ export class Repository {
   async bisect(badRef: string, goodRef: string, testFn: (node: MemoryNode) => Promise<boolean>): Promise<MemoryNode> {
     const badId = await this.resolveRef(badRef);
     const goodId = await this.resolveRef(goodRef);
-    
+
     const history = await this.history(badId, 1000);
     const range: MemoryNode[] = [];
     let foundGood = false;
@@ -915,7 +974,7 @@ export class Repository {
   async createPatch(fromRef: string, toRef: string): Promise<PatchData> {
     const fromId = await this.resolveRef(fromRef);
     const toId = await this.resolveRef(toRef);
-    
+
     const history = await this.history(toId, 100);
     const nodes: MemoryNode[] = [];
     const fileIds = new Set<string>();
@@ -1032,7 +1091,7 @@ export class Repository {
 
       await this.reset(branch, safeNodeId);
       await this.recordRefLog(branch, null, safeNodeId, author, 'reset', `Time Travel to ${targetTime.toISOString()} (${safeNodeId})`);
-      
+
       return safeNodeId;
     });
   }
@@ -1045,12 +1104,12 @@ export class Repository {
   async generateChangelog(baseRef: string, headRef: string): Promise<string> {
     const baseId = await this.resolveRef(baseRef);
     const headId = await this.resolveRef(headRef);
-    
+
     if (baseId === headId) return 'No changes.';
 
     const commits = await this.history(headId, 500); // Max 500 commits analyzed
     const path: MemoryNode[] = [];
-    
+
     let found = false;
     for (const c of commits) {
       path.push(c);
@@ -1065,7 +1124,7 @@ export class Repository {
     // path is now head -> ... -> base+1 -> base
     // Exclude base from the actual applied changes
     const appliedCommits = path.slice(0, path.length - 1).reverse(); // Oldest to newest
-    
+
     const authors = new Set<string>();
     const filesModified = new Set<string>();
     const messages: string[] = [];
@@ -1130,10 +1189,10 @@ ${messages.join('\n')}`;
 
       const branchDoc = await this.branchesCol.doc(branch).get();
       if (!branchDoc.exists) throw new AgentGitError(`Branch ${branch} not found`, 'BRANCH_NOT_FOUND');
-      
+
       const currentNodeId = branchDoc.data()?.head || null;
       if (!currentNodeId) throw new AgentGitError(`Branch ${branch} has no head`, 'EMPTY_BRANCH');
-      
+
       const headNode = await this.getNode(currentNodeId);
       const headTree = headNode.data?.tree || headNode.tree || {};
 
@@ -1156,7 +1215,7 @@ ${messages.join('\n')}`;
    */
   async detectChokepoints(branch: string, limit: number = 10): Promise<{ path: string; score: number; churn: number; authors: number }[]> {
     const commits = await this.history(branch, 300); // Scan last 300 commits
-    
+
     const stats: Record<string, { churn: number; authors: Set<string> }> = {};
 
     for (let i = 0; i < commits.length - 1; i++) {

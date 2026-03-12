@@ -171,3 +171,85 @@ Avg Tokens/Commit: ${efficiency}
     return stats.totalCost > limit;
   }
 }
+
+export interface TelemetryPayload {
+  agentId: string;
+  usage: { promptTokens: number; completionTokens: number; modelId?: string };
+  taskId?: string;
+}
+
+/**
+ * Background queue for async telemetry offloading to ensure commit hot-path remains unblocked.
+ * 
+ * Batches telemetry requests and periodically persists them to Firestore.
+ */
+export class AsyncTelemetryQueue {
+  private queue: Array<{ payload: TelemetryPayload; db: admin.firestore.Firestore; basePath: string }> = [];
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private isFlushing = false;
+  
+  constructor(
+    private maxBatchSize: number = 10,
+    private flushIntervalMs: number = 2000
+  ) {}
+
+  enqueue(db: admin.firestore.Firestore, basePath: string, payload: TelemetryPayload) {
+    this.queue.push({ payload, db, basePath });
+    if (this.queue.length >= this.maxBatchSize && !this.isFlushing) {
+      this.flush();
+    } else if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => this.flush(), this.flushIntervalMs);
+    }
+  }
+
+  async flush(): Promise<void> {
+    if (this.queue.length === 0 || this.isFlushing) return;
+    this.isFlushing = true;
+
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+
+    const batchToProcess = this.queue.splice(0, this.maxBatchSize);
+    
+    try {
+      // Process in parallel using Promise.allSettled
+      await Promise.allSettled(
+        batchToProcess.map(({ payload, db, basePath }) => 
+          EnvironmentTracker.recordUsage(db, basePath, payload.agentId, payload.usage, payload.taskId)
+        )
+      );
+    } catch (err) {
+      console.error('[AsyncTelemetryQueue] Batch flush failed:', err);
+    } finally {
+      this.isFlushing = false;
+      // If items accumulated while flushing, trigger next flush
+      if (this.queue.length > 0 && !this.flushTimer) {
+        this.flushTimer = setTimeout(() => this.flush(), this.flushIntervalMs);
+      }
+    }
+  }
+  
+  /**
+   * Immediately drains all items in the queue.
+   */
+  async drain(): Promise<void> {
+    while (this.queue.length > 0 || this.isFlushing) {
+      if (this.isFlushing) {
+        await new Promise(r => setTimeout(r, 50));
+      } else {
+        await this.flush();
+      }
+    }
+  }
+
+  get stats() {
+    return {
+      pending: this.queue.length,
+      isFlushing: this.isFlushing
+    };
+  }
+}
+
+export const telemetryQueue = new AsyncTelemetryQueue();
