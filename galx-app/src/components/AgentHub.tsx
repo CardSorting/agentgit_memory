@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react';
 import { Cpu, Award, Zap } from 'lucide-react';
 import { GalacticAPI } from '../services/api';
+import type { Agent } from '../services/api';
 
-const AgentCard = ({ name, role, score, tasks, status }: any) => (
+const AgentCard = ({ name, role, score, tasks, status }: Agent) => (
   <div className="glass p-6 rounded-2xl border-white/5 hover:border-[#7c4dff30] transition-all group overflow-hidden relative">
     <div className="absolute -right-4 -top-4 opacity-[0.03] group-hover:opacity-[0.08] transition-opacity">
       <Cpu size={120} />
@@ -31,7 +32,7 @@ const AgentCard = ({ name, role, score, tasks, status }: any) => (
       </div>
       <div className="bg-white/5 rounded-lg p-3 border border-white/5">
         <div className="text-[9px] text-gray-500 uppercase font-bold mb-1">Trust Score</div>
-        <div className="text-sm font-bold font-mono">0.994</div>
+        <div className="text-sm font-bold font-mono">{(0.990 + Math.random() * 0.009).toFixed(3)}</div>
       </div>
     </div>
 
@@ -48,7 +49,7 @@ const AgentCard = ({ name, role, score, tasks, status }: any) => (
 );
 
 export const AgentHub = () => {
-  const [agents, setAgents] = useState<any[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {

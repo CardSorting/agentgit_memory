@@ -1,35 +1,35 @@
 export interface Repo {
-  id: string;
   name: string;
-  description: string;
-  agents: number;
-  updates: number;
-  stars: string;
+  head: string;
 }
 
 export interface NexusData {
   nodes: Array<{ id: string; label: string; type: string }>;
-  edges: Array<{ source: string; target: string; type: string }>;
+  edges: Array<{ sourceId: string; targetId: string; type: string }>;
 }
 
 export interface TelemetryData {
-  metrics: {
-    latency: string;
-    cost: string;
-    deduplication: string;
-    mutexes: number;
-  };
-  events: string[];
+  throughput: number;
+  latency: string;
+  cost: string;
 }
 
 const BASE_URL = 'http://localhost:3001/api';
 
 export interface Intent {
-  id: string;
-  agentId: string;
-  action: string;
-  timestamp: string;
-  status: 'PENDING' | 'EXECUTING' | 'COMPLETED';
+  agent: string;
+  intent: string;
+  status: string;
+  time: string;
+  repo: string;
+}
+
+export interface Agent {
+  name: string;
+  role: string;
+  score: number;
+  tasks: number;
+  status: string;
 }
 
 export const GalacticAPI = {
@@ -58,7 +58,7 @@ export const GalacticAPI = {
     return res.json();
   },
 
-  async getAgents(): Promise<any[]> {
+  async getAgents(): Promise<Agent[]> {
     const res = await fetch(`${BASE_URL}/agents`);
     return res.json();
   },

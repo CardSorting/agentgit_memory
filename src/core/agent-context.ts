@@ -159,6 +159,11 @@ export class AgentContext {
     });
   }
 
+  async listAgents(limit: number = 20): Promise<AgentProfile[]> {
+    const snap = await this.agentsCol.orderBy('lastActive', 'desc').limit(limit).get();
+    return snap.docs.map(doc => doc.data() as AgentProfile);
+  }
+
   // ─── KNOWLEDGE BASES ───
   private get kbCol() {
     return this.db.collection(`${this.basePath}/knowledge_bases`);

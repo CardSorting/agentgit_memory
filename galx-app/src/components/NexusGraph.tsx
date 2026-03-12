@@ -13,11 +13,11 @@ const GraphNode = ({ x, y, label, type }: any) => (
     className="absolute -translate-x-1/2 -translate-y-1/2 group cursor-pointer"
   >
     <div className={`w-12 h-12 rounded-full glass flex items-center justify-center border-2 ${
-      type === 'COORDINATOR' ? 'border-[#7c4dff] shadow-[0_0_20px_rgba(124,77,255,0.4)]' : 'border-white/10'
+      type === 'core' ? 'border-[#7c4dff] shadow-[0_0_20px_rgba(124,77,255,0.4)]' : 'border-white/10'
     } transition-all duration-300 group-hover:scale-110 group-hover:border-[#00e676]`}>
-      {type === 'COORDINATOR' ? <Share2 size={20} className="text-[#7c4dff]" /> : <GitBranch size={18} className="text-gray-400" />}
+      {type === 'core' ? <Share2 size={20} className="text-[#7c4dff]" /> : <GitBranch size={18} className="text-gray-400" />}
     </div>
-    <div className="mt-2 text-[10px] font-bold tracking-wider text-center bg-black/50 px-2 py-0.5 rounded backdrop-blur-sm opacity-0 group-hover:opacity-100 transition-opacity">
+    <div className="mt-2 text-[10px] font-bold tracking-wider text-center bg-black/50 px-2 py-0.5 rounded backdrop-blur-sm opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">
       {label}
     </div>
   </motion.div>
@@ -40,7 +40,7 @@ export const NexusGraph = () => {
   // Simple layout logic for mock-to-real nodes
   const nodes = (data?.nodes || []).map((n, i) => {
     const angle = (i / (data?.nodes.length || 1)) * 2 * Math.PI;
-    const radius = n.type === 'COORDINATOR' ? 0 : 35;
+    const radius = n.type === 'core' ? 0 : 35;
     return {
       ...n,
       x: 50 + Math.cos(angle) * radius,
@@ -99,8 +99,8 @@ export const NexusGraph = () => {
       {/* Connecting Lines */}
       <svg className="absolute inset-0 w-full h-full pointer-events-none opacity-20">
         {(data?.edges || []).map((edge, i) => {
-          const source = nodes.find(n => n.id === edge.source);
-          const target = nodes.find(n => n.id === edge.target);
+          const source = nodes.find(n => n.id === edge.sourceId);
+          const target = nodes.find(n => n.id === edge.targetId);
           if (!source || !target) return null;
           return (
             <line 
