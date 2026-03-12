@@ -49,6 +49,10 @@ Standard databases are uni-directional; AgentGit is a full **Graph Engine**.
 - **The Strategy**: **Speculative Branching** via "Ghost Branches" allows agents to test hypotheses in safe, ephemeral isolation.
 - **The Tactics**: **Swarm Mutexes** (Claim/Release) prevent parallel-write corruption during high-frequency parallel writes.
 
+### ⚡ 4. Asynchronous High-Throughput Core
+- **The Strategy**: **Non-blocking Operations** and **O(1) Caching** ensure the main thread never stalls during peak agentic swarms.
+- **The Tactics**: A fire-and-forget `AsyncTelemetryQueue` batches telemetry in the background, while an intelligent `LRUCache` natively preserves only the most active Ghost Branches.
+
 ---
 
 ## 🛠 Strategic Toolset (MCP)
@@ -62,6 +66,7 @@ Agents interact with the memory layer via the **Model Context Protocol (MCP)**, 
 | **Integrity** | `merge_knowledge`, `decay_confidence` | Automatic memory cleanup and consensus building. |
 | **Execution** | `create_ghost_branch`, `claim_file` | Speculative exploration and collision avoidance. |
 | **Context** | `get_task_context`, `extract_subgraph` | Minimizing context window bloat via targeted extraction. |
+| **Observability** | `cache_stats`, `flush_telemetry` | Monitoring and maintaining system health and LRU cache hits. |
 
 ---
 
@@ -120,10 +125,10 @@ How does AgentGit fundamentally change how an agent solves a task?
 
 AgentGit is engineered for **Swarm Scale**:
 - **O(1) Intelligence Hubs**: Pre-computed centrality metrics for instant repo indexing.
-- **Zero Round-Trip Batching**: Atomic edge synchronization and telemetry via Firestore `WriteBatch`.
+- **Zero Round-Trip Batching**: Atomic edge synchronization and telemetry via Firestore `WriteBatch` and `AsyncTelemetryQueue`.
 - **Pre-fetched Graph Traversal**: Millisecond-latency bidirectional reasoning via recursive level-order document fetches.
 - **Speculative Merge Drivers**: Conflict forecasting at the hypothetical level (zero write amplification).
-- **Ghost Branch Diff-Caching**: Rapid ephemeral tree reconstruction with in-memory LRU caching.
+- **Ghost Branch Diff-Caching**: Rapid ephemeral tree reconstruction with strict O(1) in-memory LRU caching.
 - **Economic Guardrails**: O(1) real-time budget tracking and automated quota enforcement.
 
 ---
