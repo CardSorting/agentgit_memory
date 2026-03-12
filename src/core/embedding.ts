@@ -5,6 +5,12 @@ export interface EmbeddingConfig {
   model?: string;
   /** Output embedding dimensions. Default: 768. Recommended: 768, 1536, 3072 */
   outputDimensionality?: number;
+  /** Whether to use Vertex AI instead of the Gemini API. */
+  vertexai?: boolean;
+  /** Vertex AI project ID. Reads from GOOGLE_CLOUD_PROJECT if not provided. */
+  projectId?: string;
+  /** Vertex AI location. Reads from GOOGLE_CLOUD_LOCATION if not provided. Defaults to 'us-central1'. */
+  location?: string;
 }
 
 const DEFAULT_MODEL = 'gemini-embedding-2-preview';
@@ -13,8 +19,10 @@ const DEFAULT_DIMENSIONS = 768;
 /**
  * EmbeddingService wraps the @google/genai SDK for vector embedding generation.
  * 
- * Reads GEMINI_API_KEY (or GOOGLE_API_KEY) from environment.
- * Gracefully degrades to null when no API key is configured — never throws.
+ * For Gemini API: Reads GEMINI_API_KEY (or GOOGLE_API_KEY) from environment.
+ * For Vertex AI: Reads GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION (defaults to 'us-central1').
+ * 
+ * Gracefully degrades to null when no credentials are configured — never throws.
  */
 export class EmbeddingService {
   private ai: GoogleGenAI | null = null;
@@ -26,13 +34,23 @@ export class EmbeddingService {
     this.dimensions = config?.outputDimensionality || DEFAULT_DIMENSIONS;
 
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-    if (apiKey) {
-      try {
+    const vertexai = config?.vertexai || !!process.env.GOOGLE_CLOUD_PROJECT;
+    const projectId = config?.projectId || process.env.GOOGLE_CLOUD_PROJECT;
+    const location = config?.location || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
+
+    try {
+      if (vertexai && projectId) {
+        this.ai = new GoogleGenAI({
+          vertexai: true,
+          project: projectId,
+          location: location
+        });
+      } else if (apiKey) {
         this.ai = new GoogleGenAI({ apiKey });
-      } catch (e) {
-        console.warn('[EmbeddingService] Failed to initialize GoogleGenAI:', (e as Error).message);
-        this.ai = null;
       }
+    } catch (e) {
+      console.warn('[EmbeddingService] Failed to initialize GoogleGenAI:', (e as Error).message);
+      this.ai = null;
     }
   }
 

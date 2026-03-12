@@ -39,7 +39,9 @@ async function verifySchema() {
   // 3. Agent Context
   console.log('\n3. Testing AgentContext with EmbeddingService...');
   const embeddingService = new EmbeddingService({ outputDimensionality: 768 });
-  console.log(`   EmbeddingService available: ${embeddingService.isAvailable()} (needs GEMINI_API_KEY env var)`);
+  console.log(`   EmbeddingService available: ${embeddingService.isAvailable()}`);
+  console.log(`     - Gemini API: ${!!(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)}`);
+  console.log(`     - Vertex AI: ${!!process.env.GOOGLE_CLOUD_PROJECT} (Project: ${process.env.GOOGLE_CLOUD_PROJECT || 'N/A'})`);
   const ctx = new AgentContext(ws, embeddingService);
   await ctx.registerAgent('agent001', 'TestBot', 'verifier', ['read', 'write']);
   const agentProfile = await ctx.getAgent('agent001');
