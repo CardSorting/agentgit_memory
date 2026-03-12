@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import type { Repository } from './repository.js';
 import type { AgentContext, TraversalFilter } from './agent-context.js';
+import { EnvironmentTracker } from './tracker.js';
 
 export class AgentGitMCP {
   private server: McpServer;
@@ -791,6 +792,65 @@ export class AgentGitMCP {
           try {
             const result = await this.agentContext!.reembedAll();
             return { content: [{ type: 'text', text: `Batch re-embedding complete. Embedded: ${result.embeddedCount}, Skipped: ${result.skippedCount}` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_get_telemetry',
+        'Audit your own intelligence usage: Get real-time cost, token, and commit telemetry for the current agent or task.',
+        {
+          agentId: z.string().optional().describe('Filter by specific Agent ID'),
+          taskId: z.string().optional().describe('Filter by specific Task ID')
+        },
+        async (args) => {
+          try {
+            const stats = await EnvironmentTracker.getStats(this.repo.getDb(), this.repo.getBasePath(), args.agentId, args.taskId);
+            const report = EnvironmentTracker.getReport(stats);
+            return { content: [{ type: 'text', text: report }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_get_top_hubs',
+        'Intelligent Onboarding: Identify the most important "Hub" nodes in the global knowledge graph for rapid cognitive indexing.',
+        {
+          limit: z.number().optional().default(10).describe('Max number of hubs to return')
+        },
+        async (args) => {
+          try {
+            const hubs = await this.agentContext!.getGlobalCentrality(args.limit);
+            const formatted = hubs.map(h => `Node: ${h.kbId} | Centrality Score: ${h.score}`).join('\n');
+            return { content: [{ type: 'text', text: formatted || 'No hubs discovered yet.' }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_simulate_merge',
+        'Speculative Execution: Forecast conflicts and blast radius by simulating a merge between two refs in memory.',
+        {
+          source: z.string().describe('Source branch or ref'),
+          target: z.string().describe('Target branch or ref')
+        },
+        async (args) => {
+          try {
+            const result = await this.repo.simulateMerge(args.source, args.target);
+            const formatted = `
+=== Speculative Merge: ${args.source} -> ${args.target} ===
+LCA: ${result.lcaId || 'None'}
+Status: ${result.hasConflicts ? '❌ CONFLICT' : '✅ CLEAN'}
+Conflicts: ${result.conflicts.join(', ') || 'None'}
+Affected Paths: ${result.affectedPaths.join(', ') || 'None'}
+            `.trim();
+            return { content: [{ type: 'text', text: formatted }] };
           } catch (e: any) {
             return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
           }

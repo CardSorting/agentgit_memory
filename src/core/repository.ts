@@ -28,8 +28,9 @@ export interface MemoryNode {
   message: string;
   timestamp: admin.firestore.Timestamp;
   author: string;
-  type: 'snapshot' | 'summary';
-  tree?: Record<string, string> | undefined;
+  type: 'snapshot' | 'summary' | 'diff';
+  tree?: Record<string, string> | undefined; // Full snapshot (for 'snapshot' type)
+  changes?: Record<string, string> | undefined; // Only changes (for 'diff' type)
   usage?: Usage | undefined;
   metadata?: Record<string, any> | undefined;
 }
@@ -163,6 +164,16 @@ export class Repository {
     return doc.data() as MemoryNode;
   }
 
+  /**
+   * Bulk fetch nodes in a single round-trip.
+   */
+  async bulkGetNodes(nodeIds: string[]): Promise<MemoryNode[]> {
+    if (nodeIds.length === 0) return [];
+    const refs = nodeIds.map(id => this.nodesCol.doc(id));
+    const snaps = await this.db.getAll(...refs);
+    return snaps.filter(s => s.exists).map(s => s.data() as MemoryNode);
+  }
+
   // ─── Branch Operations ───
 
   async createBranch(name: string, fromBranchOrNode?: string, options: { isEphemeral?: boolean } = {}): Promise<void> {
@@ -209,7 +220,7 @@ export class Repository {
 
   async commit(
     branchName: string, data: any, author: string, message: string = '',
-    options: { type?: 'snapshot' | 'summary'; usage?: Usage; metadata?: Record<string, any> } = {}
+    options: { type?: 'snapshot' | 'summary' | 'diff'; usage?: Usage; metadata?: Record<string, any> } = {}
   ): Promise<string> {
     return executor.execute(`commit:${branchName}`, async () => {
       return TaskMutex.runExclusive(`branch:${this.basePath}:${branchName}`, async () => {
@@ -243,6 +254,12 @@ export class Repository {
           transaction.update(branchRef, { head: nodeId });
         });
         
+        // Persist telemetry: Background offload to minimize round-trip blocking
+        if (options.usage) {
+          EnvironmentTracker.recordUsage(this.db, this.basePath, author, options.usage, this.taskId)
+            .catch(err => console.error('Telemetry offload failed:', err));
+        }
+
         await this.recordRefLog(branchName, null, nodeId, author, 'commit', message);
         await this.triggerHook('post-commit', { branchName, nodeId, author, message, data });
         return nodeId;
@@ -265,7 +282,40 @@ export class Repository {
     }
     if (!nodeId) return null;
     const nodeDoc = await this.nodesCol.doc(nodeId).get();
-    return nodeDoc.exists ? nodeDoc.data() as MemoryNode : null;
+    if (!nodeDoc.exists) return null;
+    
+    const node = nodeDoc.data() as MemoryNode;
+    // Resolve full tree if this is a diff node
+    if (node.type === 'diff' && !node.tree) {
+      node.tree = await this.resolveTree(node);
+    }
+    return node;
+  }
+
+  private treeCache = new Map<string, Record<string, string>>();
+
+  /**
+   * Recursively resolves the full tree for a diff-based node.
+   * Uses an in-memory cache to avoid redundant network lookups for ghost branches.
+   */
+  private async resolveTree(node: MemoryNode): Promise<Record<string, string>> {
+    if (this.treeCache.has(node.id)) return this.treeCache.get(node.id)!;
+    if (node.tree) {
+      this.treeCache.set(node.id, node.tree);
+      return node.tree;
+    }
+    if (!node.parentId) return node.changes || {};
+
+    const parent = await this.checkout(node.parentId);
+    const parentTree = parent?.tree || {};
+    const resolved = { ...parentTree, ...node.changes };
+    
+    // Cache the resolved tree for future checkouts/traversals
+    this.treeCache.set(node.id, resolved);
+    // Prune cache if it gets too large (simple LRU logic could be added)
+    if (this.treeCache.size > 500) this.treeCache.clear();
+
+    return resolved;
   }
 
   // ─── Tag ───
@@ -351,6 +401,44 @@ export class Repository {
       await this.recordRefLog(targetBranch, targetHead, resultNodeId, author, 'merge', `Merge ${sourceBranch}`);
       return resultNodeId;
     });
+  }
+
+  /**
+   * Speculative Merge Simulation: Forecasts conflicts and blast radius without writing a commit.
+   * Perfect for "What-If" analysis in agentic swarms.
+   */
+  async simulateMerge(sourceRef: string, targetRef: string): Promise<ConflictResult & { lcaId: string | null; affectedPaths: string[] }> {
+    const sourceHead = await this.resolveRef(sourceRef);
+    const targetHead = await this.resolveRef(targetRef);
+    const lcaId = await this.findLCA(sourceHead, targetHead);
+
+    if (!lcaId) {
+      // If no LCA, everything in source might be new
+      const sourceNode = await this.getNode(sourceHead);
+      const sourceTree = sourceNode.tree || sourceNode.data?.tree || {};
+      return {
+        hasConflicts: false,
+        conflicts: [],
+        mergedTree: sourceTree,
+        lcaId: null,
+        affectedPaths: Object.keys(sourceTree)
+      };
+    }
+
+    const conflictResult = await this.calculateMerge(lcaId, sourceHead, targetHead);
+    const sourceNode = await this.getNode(sourceHead);
+    const sourceTree = sourceNode.tree || sourceNode.data?.tree || {};
+    const baseNode = await this.getNode(lcaId);
+    const baseTree = baseNode.tree || baseNode.data?.tree || {};
+
+    // Identify paths that changed in source relative to base
+    const affectedPaths = Object.keys(sourceTree).filter(p => sourceTree[p] !== baseTree[p]);
+
+    return {
+      ...conflictResult,
+      lcaId,
+      affectedPaths
+    };
   }
 
   private async calculateMerge(baseId: string, sourceId: string, targetId: string): Promise<ConflictResult> {

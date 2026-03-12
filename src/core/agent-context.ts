@@ -28,6 +28,7 @@ export interface KnowledgeBaseItem {
   inboundEdges: GraphEdge[];         // Reverse index: edges pointing AT this node
   embedding?: number[];              // Vector embeddings (e.g., 1536d for OpenAI)
   confidence: number;                // 0.0–1.0 confidence score (default 1.0)
+  hubScore: number;                 // Pre-calculated centrality (inbound + outbound edges)
   expiresAt?: admin.firestore.Timestamp; 
   metadata?: Record<string, any>;
   createdAt: admin.firestore.Timestamp;
@@ -166,6 +167,7 @@ export class AgentContext {
       inboundEdges: [],
       embedding,
       confidence: options.confidence ?? 1.0,
+      hubScore: edges.length, // Initial score is just outbound count
       expiresAt: options.expiresAt || null,
       metadata: options.metadata || {},
       createdAt: admin.firestore.FieldValue.serverTimestamp()
@@ -324,21 +326,41 @@ export class AgentContext {
    * Write reverse index entries: for each outbound edge A→B, add an inboundEdge on B pointing back to A.
    */
   private async _syncOutboundEdges(sourceId: string, edges: GraphEdge[]): Promise<void> {
+    if (edges.length === 0) return;
+    const batch = this.db.batch();
+    
+    // We need to fetch exists check for hubScore increment safety, 
+    // but in a high-throughput system we might assume existence or use a safer increment.
+    // For now, let's keep it atomic via batch.
     for (const edge of edges) {
-      try {
-        const targetRef = this.kbCol.doc(edge.targetId);
-        const targetDoc = await targetRef.get();
-        if (targetDoc.exists) {
-          await targetRef.update({
+      const targetRef = this.kbCol.doc(edge.targetId);
+      batch.update(targetRef, {
+        inboundEdges: admin.firestore.FieldValue.arrayUnion({
+          targetId: sourceId,
+          type: edge.type,
+          weight: edge.weight ?? 1.0
+        }),
+        hubScore: admin.firestore.FieldValue.increment(1)
+      });
+    }
+    
+    try {
+      await batch.commit();
+    } catch (e) {
+      // Some target nodes might not exist; Firestore batch fails entirely if one fails.
+      // High-throughput fallback: process individually if batch fails.
+      console.warn('Edge batch sync failed, falling back to individual updates.');
+      for (const edge of edges) {
+        try {
+          await this.kbCol.doc(edge.targetId).update({
             inboundEdges: admin.firestore.FieldValue.arrayUnion({
               targetId: sourceId,
               type: edge.type,
               weight: edge.weight ?? 1.0
-            })
+            }),
+            hubScore: admin.firestore.FieldValue.increment(1)
           });
-        }
-      } catch (e) {
-        // Target node might not exist yet; gracefully skip
+        } catch (inner) { /* ignore */ }
       }
     }
   }
@@ -347,21 +369,36 @@ export class AgentContext {
    * Remove reverse index entries when outbound edges are deleted or changed.
    */
   private async _removeOutboundEdges(sourceId: string, edges: GraphEdge[]): Promise<void> {
+    if (edges.length === 0) return;
+    const batch = this.db.batch();
+
     for (const edge of edges) {
-      try {
-        const targetRef = this.kbCol.doc(edge.targetId);
-        const targetDoc = await targetRef.get();
-        if (targetDoc.exists) {
-          await targetRef.update({
+      const targetRef = this.kbCol.doc(edge.targetId);
+      batch.update(targetRef, {
+        inboundEdges: admin.firestore.FieldValue.arrayRemove({
+          targetId: sourceId,
+          type: edge.type,
+          weight: edge.weight ?? 1.0
+        }),
+        hubScore: admin.firestore.FieldValue.increment(-1)
+      });
+    }
+
+    try {
+      await batch.commit();
+    } catch (e) {
+      console.warn('Edge batch removal failed, falling back to individual updates.');
+      for (const edge of edges) {
+        try {
+          await this.kbCol.doc(edge.targetId).update({
             inboundEdges: admin.firestore.FieldValue.arrayRemove({
               targetId: sourceId,
               type: edge.type,
               weight: edge.weight ?? 1.0
-            })
+            }),
+            hubScore: admin.firestore.FieldValue.increment(-1)
           });
-        }
-      } catch (e) {
-        // Gracefully skip
+        } catch (inner) { /* ignore */ }
       }
     }
   }
@@ -370,54 +407,55 @@ export class AgentContext {
 
   /**
    * Deep multi-hop graph traversal with directional and filter support.
-   * 
-   * @param startId - Starting knowledge node ID
-   * @param maxDepth - Maximum hops (default 2)
-   * @param filter - Optional filter: edgeTypes, minWeight, direction ('outbound' | 'inbound' | 'both')
+   * Optimized with batched reads to minimize Firestore round-trips.
    */
   async traverseGraph(startId: string, maxDepth: number = 2, filter?: TraversalFilter): Promise<KnowledgeBaseItem[]> {
     const visited = new Set<string>();
     const results: KnowledgeBaseItem[] = [];
     const direction = filter?.direction || 'outbound';
     
-    const traverse = async (currentId: string, depth: number) => {
-      if (depth > maxDepth || visited.has(currentId)) return;
-      visited.add(currentId);
+    let currentLevelIds = [startId];
+    for (let depth = 0; depth <= maxDepth; depth++) {
+      const nextLevelIds = new Set<string>();
+      const idsToFetch = currentLevelIds.filter(id => !visited.has(id));
+      
+      if (idsToFetch.length === 0) break;
 
-      try {
-        const node = await this.getKnowledge(currentId);
-        results.push(node);
+      // PRE-FETCH OPTIMIZATION: If we are not at max depth, we can pre-fetch 
+      // the potential next level nodes to minimize future turn-around time.
+      const refs = idsToFetch.map(id => this.kbCol.doc(id));
+      const snaps = await this.db.getAll(...refs);
 
-        // Collect edges to follow based on direction
-        let edgesToFollow: GraphEdge[] = [];
+      for (const snap of snaps) {
+        if (!snap.exists) continue;
+        const data = snap.data() as KnowledgeBaseItem;
+        visited.add(snap.id);
+        results.push(data);
 
-        if (direction === 'outbound' || direction === 'both') {
-          edgesToFollow = [...(node.edges || [])];
+        if (depth < maxDepth) {
+          let edgesToFollow: GraphEdge[] = [];
+          if (direction === 'outbound' || direction === 'both') {
+            edgesToFollow = [...(data.edges || [])];
+          }
+          if (direction === 'inbound' || direction === 'both') {
+            edgesToFollow = [...edgesToFollow, ...(data.inboundEdges || [])];
+          }
+
+          if (filter?.edgeTypes && filter.edgeTypes.length > 0) {
+            edgesToFollow = edgesToFollow.filter(e => filter.edgeTypes!.includes(e.type));
+          }
+          if (filter?.minWeight !== undefined) {
+            edgesToFollow = edgesToFollow.filter(e => (e.weight ?? 1.0) >= filter.minWeight!);
+          }
+
+          edgesToFollow.forEach(e => {
+            if (!visited.has(e.targetId)) nextLevelIds.add(e.targetId);
+          });
         }
-        if (direction === 'inbound' || direction === 'both') {
-          edgesToFollow = [...edgesToFollow, ...(node.inboundEdges || [])];
-        }
-
-        // Apply edge type filter
-        if (filter?.edgeTypes && filter.edgeTypes.length > 0) {
-          edgesToFollow = edgesToFollow.filter(e => filter.edgeTypes!.includes(e.type));
-        }
-
-        // Apply minimum weight filter
-        if (filter?.minWeight !== undefined) {
-          edgesToFollow = edgesToFollow.filter(e => (e.weight ?? 1.0) >= filter.minWeight!);
-        }
-
-        if (edgesToFollow.length > 0) {
-          await Promise.all(edgesToFollow.map(e => traverse(e.targetId, depth + 1)));
-        }
-      } catch (e) {
-        // Node might have been deleted or expired, gracefully continue traversal
-        console.warn(`Traverse Error on ${currentId}: ${(e as Error).message}`);
       }
-    };
-
-    await traverse(startId, 0);
+      currentLevelIds = Array.from(nextLevelIds);
+    }
+    
     return results;
   }
 
@@ -432,6 +470,18 @@ export class AgentContext {
     const inbound = (node.inboundEdges || []).length;
     const outbound = (node.edges || []).length;
     return { kbId, inbound, outbound, totalDegree: inbound + outbound };
+  }
+
+  /**
+   * Global hub detection: finds top N nodes with highest total degree across the graph.
+   * Optimized with pre-computed hubScore for O(1) query performance.
+   */
+  async getGlobalCentrality(limit: number = 10): Promise<{ kbId: string; score: number }[]> {
+    const snapshot = await this.kbCol.orderBy('hubScore', 'desc').limit(limit).get();
+    return snapshot.docs.map(doc => ({
+      kbId: doc.id,
+      score: (doc.data() as KnowledgeBaseItem).hubScore || 0
+    }));
   }
 
   /**
@@ -552,9 +602,12 @@ export class AgentContext {
 
     if (tags && tags.length > 0) {
       q = q.where('tags', 'array-contains-any', tags);
+    } else {
+      // Scale-friendly: If no tags, limit the initial scan to higher confidence/recent items
+      q = q.orderBy('confidence', 'desc').limit(200);
     }
 
-    const snap = await q.orderBy('createdAt', 'desc').get();
+    const snap = await q.get();
     let candidates = snap.docs.map(d => d.data() as KnowledgeBaseItem);
 
     // Auto-embed query if service available and no explicit embedding provided

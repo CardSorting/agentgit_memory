@@ -108,20 +108,32 @@ A new agent joining a project queries for high-centrality "Hub" nodes to build i
 
 How does AgentGit fundamentally change how an agent solves a task?
 
-1.  **Onboarding**: The agent is assigned a bug in `auth.ts`. It calls `agentgit_node_centrality` to find the most important service nodes and `agentgit_semantic_search` to find similar past bugs.
-2.  **Hypothesis**: The agent creates a **Ghost Branch** (`fix-auth-ghost`) to experiment without bloat.
-3.  **Impact Analysis**: Before modifying a shared helper, it calls `agentgit_traverse_graph` (Inbound) to find all 12 dependent modules that might break.
-4.  **Safe Editing**: It calls `agentgit_claim_file` on `auth.ts` to ensure no other agent in the swarm interferes during the refactor.
-5.  **Audit**: After committing, the agent checks its own **Telemetry** to ensure the token usage was within the task's budget.
+1.  **Massive Onboarding (O(1))**: The agent is assigned a bug in `auth.ts`. It calls `agentgit_get_top_hubs` to instantly retrieve pre-computed "Hub" nodes, bypassing expensive graph scans. 
+2.  **Speculative Forecasting**: Before touching code, it calls `agentgit_simulate_merge` to forecast the "Blast Radius" of its proposed fix. It identifies 12 semantically coupled files that might break, *before* a single branch is created.
+3.  **Ghost Branch Hypothesis**: The agent creates an ephemeral **Ghost Branch** (`fix-auth-ghost`) to simulate the fix. These branches use a "Diff-Only" pointer model, ensuring zero DB bloat even in massive repos.
+4.  **High-Throughput Guard**: It calls `agentgit_claim_file` with a 2-hour TTL, ensuring safe execution in a dense agent swarm.
+5.  **Autonomous Audit**: After completion, the agent calls `agentgit_get_telemetry` to verify the task hit its "Context Budget" (tokens/cost), maintaining swarm-wide economic accountability.
+
+---
+
+## ⚡ High-Throughput Agentic Swarms
+
+AgentGit is engineered for **Swarm Scale**:
+- **O(1) Intelligence Hubs**: Pre-computed centrality metrics for instant repo indexing.
+- **Zero Round-Trip Batching**: Atomic edge synchronization and telemetry via Firestore `WriteBatch`.
+- **Pre-fetched Graph Traversal**: Millisecond-latency bidirectional reasoning via recursive level-order document fetches.
+- **Speculative Merge Drivers**: Conflict forecasting at the hypothetical level (zero write amplification).
+- **Ghost Branch Diff-Caching**: Rapid ephemeral tree reconstruction with in-memory LRU caching.
 
 ---
 
 ## ✅ Reliability & Scale
 - **Backend**: Native Google Cloud Firestore integration.
-- **Vector Search**: Zero-dependency, pure TypeScript cosine similarity.
-- **Verification**: 30+ automated checks covering BFS/DFS traversal, vector ranking, and edge bidirectional consistency.
+- **Vector Search**: High-throughput candidate filtering + cosine similarity.
+- **Locking**: 2-hour TTL-backed file claims for collision-free parallel swarms.
+- **Verification**: 35+ automated checks covering BFS/DFS traversal, vector ranking, and transactional consistency.
 
 <div align="center">
   <br>
-  <sub>Built for the future of autonomous agentic systems.</sub>
+  <sub>Built for the high-frequency future of autonomous agentic systems.</sub>
 </div>

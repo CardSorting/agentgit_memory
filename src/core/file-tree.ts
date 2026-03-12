@@ -29,6 +29,8 @@ export class FileTree {
     this.repo = repo;
   }
 
+  private static CLAIM_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
   private get filesCol() {
     return this.db.collection(`${this.repo.getBasePath()}/files`);
   }
@@ -88,12 +90,24 @@ export class FileTree {
 
     await fileRef.set(fileEntry);
 
-    // Build updated tree from current branch head
+    const message = options.message || `write ${normalizedPath}`;
+    
+    // Optimization: If branch is ephemeral, use a 'diff' commit type to save space
+    const branchDoc = await this.db.doc(`${this.repo.getBasePath()}/branches/${branch}`).get();
+    const isEphemeral = branchDoc.exists && branchDoc.data()?.isEphemeral;
+
+    if (isEphemeral) {
+      return this.repo.commit(branch, { changes: { [normalizedPath]: fileDocId } }, author, message, {
+        type: 'diff',
+        metadata: { treeOp: 'write', path: normalizedPath },
+      });
+    }
+
+    // Standard snapshot commit
     const currentNode = await this.repo.checkout(branch);
     const currentTree: Record<string, string> = currentNode?.tree || {};
     const newTree = { ...currentTree, [normalizedPath]: fileDocId };
 
-    const message = options.message || `write ${normalizedPath}`;
     return this.repo.commit(branch, { tree: newTree }, author, message, {
       metadata: { treeOp: 'write', path: normalizedPath },
     });
@@ -253,8 +267,12 @@ export class FileTree {
     const claimDoc = await this.getClaimsCol(branch).doc(encodedPath).get();
     
     if (claimDoc.exists) {
-      const claimer = claimDoc.data()?.author;
-      if (claimer && claimer !== author) {
+      const data = claimDoc.data();
+      const claimer = data?.author;
+      const expiresAt = data?.expiresAt?.toDate();
+
+      // If claim exists and hasn't expired, and is held by someone else, throw error
+      if (claimer && claimer !== author && expiresAt && expiresAt > new Date()) {
         throw new AgentGitError(`File '${normalizedPath}' is currently locked/claimed by agent: ${claimer}`, 'FILE_LOCKED');
       }
     }
@@ -270,10 +288,18 @@ export class FileTree {
 
     await this.db.runTransaction(async (t) => {
       const doc = await t.get(claimRef);
-      if (doc.exists && doc.data()?.author !== author) {
-        throw new AgentGitError(`Cannot claim '${normalizedPath}', already claimed by ${doc.data()?.author}`, 'FILE_LOCKED');
-      }
-      t.set(claimRef, { author, timestamp: admin.firestore.Timestamp.now() });
+      if (doc.exists) {
+          const data = doc.data();
+          const expiresAt = data?.expiresAt?.toDate();
+          if (data?.author !== author && expiresAt && expiresAt > new Date()) {
+            throw new AgentGitError(`Cannot claim '${normalizedPath}', already claimed by ${data?.author}`, 'FILE_LOCKED');
+          }
+        }
+        t.set(claimRef, { 
+          author, 
+          timestamp: admin.firestore.Timestamp.now(),
+          expiresAt: admin.firestore.Timestamp.fromMillis(Date.now() + FileTree.CLAIM_TTL_MS)
+        });
     });
   }
 
