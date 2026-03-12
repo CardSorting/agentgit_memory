@@ -146,7 +146,7 @@ async function verifySchema() {
   // 10. Cosine Similarity Vector Search
   console.log('\n10. Testing Cosine Similarity Search...');
   
-  // Create nodes with synthetic embeddings (4d for simplicity)
+  // Create nodes with distinct vector patterns for deterministic testing
   await ctx.addKnowledge('vec-auth', 'vector', 'Authentication system design', {
     tags: ['vector-test'],
     embedding: [0.9, 0.1, 0.0, 0.0],  // Auth-heavy vector

@@ -46,7 +46,7 @@ async function demo() {
   console.log(`\nReflog count: ${reflog.length} (Expected: 11 including default branch init)`);
 
   // 4. Timeout Demo
-  console.log('\nTesting ActionExecutor Timeout (Simulated long task)...');
+  console.log('\nTesting ActionExecutor Timeout (Long running task)...');
   try {
     await executor.execute('slow-task', async () => {
       await new Promise(r => setTimeout(r, 40000)); // 40s (Exceeds 30s limit)

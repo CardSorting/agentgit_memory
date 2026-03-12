@@ -61,10 +61,21 @@ async function hyperDemo() {
   const badId = await repo.resolveRef('main');
   
   const firstBad = await repo.bisect(badId, goodId, async (node) => {
-    // Test: val must be positive
-    // In a real app, you would read the file at this node
-    // Simple mock check for this demo:
-    return !node.message.includes('math.ts') || !node.id.includes('bad_node_mock'); // Simplified for demo
+    try {
+      // True verification: Read the actual file from this exact commit node in history
+      const file = await ft.readFileAtNode(node.id, 'math.ts');
+      
+      // Parse the actual code to find the regression
+      const match = file.content.match(/export const val = (-?\\d+);/);
+      if (!match) return true; // Could not find export, consider good
+      
+      // Good if positive. The regression introduced a negative value.
+      const num = parseInt(match[1]!, 10);
+      return num > 0;
+    } catch (e: any) {
+      // File didn't exist yet, we'll consider that 'good' for this bisect window
+      return true;
+    }
   });
   console.log(`   Bisect found first regression: ${firstBad.message}`);
 
