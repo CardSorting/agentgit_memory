@@ -7,8 +7,8 @@ async function main() {
   console.log('🔄 Initializing Connection...');
   const conn = new Connection({ projectId: 'demo-project' });
   
-  const workspaceId = 'test-hydradb-ws';
-  const userId = 'hydradb-tester';
+  const workspaceId = 'test-memory-ws';
+  const userId = 'memory-tester';
   
   console.log(`📂 Initializing Workspace ${workspaceId} for User ${userId}...`);
   const ws = new Workspace(conn, userId, workspaceId);
@@ -17,12 +17,11 @@ async function main() {
   console.log('🧠 Initializing AgentContext...');
   const ctx = new AgentContext(ws);
 
-  const agentId = 'agent-hydra-001';
-  
-  console.log('\n=======================================');
-  console.log('🧪 TEST 1: MEMORY LAYERS (Stateful Agents)');
-  console.log('=======================================');
-  await ctx.registerAgent(agentId, 'Hydra Tester', 'tester', ['read', 'write']);
+  const agentId = 'agent-memory-001';
+
+  // 1. Register Agent
+  console.log('\n1. Registering Agent Profile...');
+  await ctx.registerAgent(agentId, 'Memory Tester', 'tester', ['read', 'write']);
   
   console.log('📝 Appending memory layers...');
   await ctx.appendMemoryLayer(agentId, 'User prefers TypeScript strictly typed.');
@@ -31,35 +30,41 @@ async function main() {
   const profile = await ctx.getAgent(agentId);
   console.log(`✅ Agent memory layer retrieved:`, profile.memoryLayer);
   
-  console.log('\n=======================================');
-  console.log('🧪 TEST 2: ULTRA-LOW LATENCY IN-MEMORY CACHE');
+  console.log('\n2. Testing Ultra-Low Latency In-Memory Cache');
   console.log('=======================================');
   
   console.log('📊 Current Cache Stats:', ctx.getCacheStats());
   
   console.log('✍️ Creating Knowledge Nodes...');
-  // Force delete if running multiple times
-  try { await ctx.deleteKnowledge('hydra-kb-1'); } catch (e) {}
-  try { await ctx.deleteKnowledge('hydra-kb-2'); } catch (e) {}
+  // Cleanup previous runs if they exist
+  try { await ctx.deleteKnowledge('memory-kb-1'); } catch (e) {}
+  try { await ctx.deleteKnowledge('memory-kb-2'); } catch (e) {}
 
-  await ctx.addKnowledge('hydra-kb-1', 'fact', 'HydraDB uses in-memory flat execution.', { tags: ['db'] });
-  await ctx.addKnowledge('hydra-kb-2', 'fact', 'AgentGit V2 replaces VectorDBs with Graphs.', { edges: [{ targetId: 'hydra-kb-1', type: 'supports' }] });
-  
+  await ctx.addKnowledge('memory-kb-1', 'fact', 'AgentGit uses in-memory flat execution.', { tags: ['db'] });
+  await ctx.addKnowledge('memory-kb-2', 'fact', 'AgentGit V2 replaces VectorDBs with Graphs.', { edges: [{ targetId: 'memory-kb-1', type: 'supports' }] });
+  console.log('✅ Created Knowledge Nodes.');
+
   // Cache check after insert. addKnowledge should warm the cache.
   console.log('📊 Cache Stats after insert:', ctx.getCacheStats());
   
-  console.log('🔍 Fetching node hydra-kb-1 to test cache hits...');
-  const node1 = await ctx.getKnowledge('hydra-kb-1');
-  console.log(`✅ Retrieved node directly. Content: "${node1.content}"`);
+  // 4. Test Fetch (Should hit cache)
+  console.log('\n4. Testing Cache Latency...');
+  console.log('🔍 Fetching node memory-kb-1 to test cache hits...');
+  const node1 = await ctx.getKnowledge('memory-kb-1');
+  console.log(`✅ Fetched: ${node1.content}`);
   console.log('📊 Cache Stats after direct fetch:', ctx.getCacheStats());
 
-  console.log('🕸 Traversing the graph from hydra-kb-2...');
-  const traverseResults = await ctx.traverseGraph('hydra-kb-2', 1);
-  console.log(`✅ Traversed ${traverseResults.length} nodes from hydra-kb-2.`);
+  // 5. Test Traverse
+  console.log('\n5. Testing Graph Traversal...');
+  console.log('🕸 Traversing the graph from memory-kb-2...');
+  const traverseResults = await ctx.traverseGraph('memory-kb-2', 1);
+  console.log(`✅ Traversed ${traverseResults.length} nodes from memory-kb-2.`);
   console.log('📊 Cache Stats after graph traversal (Should show hits):', ctx.getCacheStats());
 
+  console.log('\n--- Final Cache Stats ---');
+  console.dir(ctx.getCacheStats());
 
-  console.log('\n✅ All HydraDB memory tests passed.');
+  console.log('\n✅ All memory tests passed.');
   process.exit(0);
 }
 
