@@ -2,13 +2,16 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import type { Repository } from './repository.js';
+import type { AgentContext, TraversalFilter } from './agent-context.js';
 
 export class AgentGitMCP {
   private server: McpServer;
   private repo: Repository;
+  private agentContext?: AgentContext | undefined;
 
-  constructor(repo: Repository) {
+  constructor(repo: Repository, agentContext?: AgentContext) {
     this.repo = repo;
+    this.agentContext = agentContext;
     this.server = new McpServer({
       name: 'AgentGit',
       version: '1.0.0'
@@ -499,6 +502,243 @@ export class AgentGitMCP {
         }
       }
     );
+
+    if (this.agentContext) {
+      this.server.tool(
+        'agentgit_add_knowledge',
+        'Add a new node to the Knowledge Graph',
+        {
+          kbId: z.string().describe('Unique ID or "auto" to generate'),
+          type: z.enum(['fact', 'vector', 'rule']).describe('Type of knowledge item'),
+          content: z.string().describe('The knowledge payload or fact'),
+          tags: z.string().optional().describe('Comma-separated list of tags (e.g., "architecture,auth")'),
+          edgesJson: z.string().optional().describe('JSON string of array of GraphEdge objects: [{ targetId, type, weight }]')
+        },
+        async (args) => {
+          try {
+            const tagsArray = args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : [];
+            let edgesArray = [];
+            if (args.edgesJson) {
+              edgesArray = JSON.parse(args.edgesJson);
+            }
+            const newId = await this.agentContext!.addKnowledge(args.kbId, args.type, args.content, {
+              tags: tagsArray,
+              edges: edgesArray
+            });
+            return { content: [{ type: 'text', text: `Successfully added knowledge graph node: ${newId}` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_query_graph',
+        'Search the knowledge graph using semantic similarity (cosine) or substring matching with tag filtering',
+        {
+          query: z.string().describe('Substring query to search within content'),
+          tags: z.string().optional().describe('Comma-separated tags to filter by'),
+          limit: z.number().optional().default(10).describe('Max results'),
+          queryEmbeddingJson: z.string().optional().describe('Optional JSON array of numbers representing the query embedding vector for cosine similarity ranking')
+        },
+        async (args) => {
+          try {
+            const tagsArray = args.tags ? args.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined;
+            let queryEmbedding: number[] | undefined;
+            if (args.queryEmbeddingJson) {
+              queryEmbedding = JSON.parse(args.queryEmbeddingJson);
+            }
+            const results = await this.agentContext!.searchKnowledge(args.query, tagsArray, args.limit, queryEmbedding);
+            const formatted = results.map(r => `[${r.itemId}] (${r.type}) conf:${(r as any).confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\n${r.content}`).join('\n\n');
+            return { content: [{ type: 'text', text: formatted || 'No knowledge graph nodes found matching criteria.' }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_traverse_graph',
+        'Traverse graph edges to find interconnected knowledge nodes with directional and type/weight filtering',
+        {
+          kbId: z.string().describe('The starting Knowledge Base item ID'),
+          maxDepth: z.number().optional().default(2).describe('Maximum number of hops (edges) to traverse'),
+          direction: z.enum(['outbound', 'inbound', 'both']).optional().default('outbound').describe('Edge direction to follow'),
+          edgeTypes: z.string().optional().describe('Comma-separated edge types to follow (supports,contradicts,blocks,depends_on,references)'),
+          minWeight: z.number().optional().describe('Minimum edge weight threshold (0.0–1.0)')
+        },
+        async (args) => {
+          try {
+            const filter: TraversalFilter = { direction: args.direction as any };
+            if (args.edgeTypes) {
+              filter.edgeTypes = args.edgeTypes.split(',').map(t => t.trim()) as any[];
+            }
+            if (args.minWeight !== undefined) {
+              filter.minWeight = args.minWeight;
+            }
+            const results = await this.agentContext!.traverseGraph(args.kbId, args.maxDepth, filter);
+            const formatted = results.map(r => `[${r.itemId}] (${r.type}) conf:${(r as any).confidence ?? 1.0} tags: [${r.tags?.join(', ')}]\nOutbound: ${JSON.stringify(r.edges)}\nInbound: ${JSON.stringify((r as any).inboundEdges || [])}\n${r.content}`).join('\n\n');
+            return { content: [{ type: 'text', text: formatted || 'No connected edge nodes found.' }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_get_agent_bundle',
+        'Fetch a holistic intelligence bundle containing an agent profile, its active tasks, and recent unexpired graph nodes.',
+        {
+          agentId: z.string().describe('Agent Identity ID')
+        },
+        async (args) => {
+          try {
+            const bundle = await this.agentContext!.getAgentBundle(args.agentId);
+            return { content: [{ type: 'text', text: JSON.stringify(bundle, null, 2) }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_get_task_context',
+        'Generate a perfect contextual window for an agent working on a specific task, resolving the multi-hop graph of required knowledge automatically.',
+        {
+          taskId: z.string().describe('The ID of the task to resolve context for')
+        },
+        async (args) => {
+          try {
+            const context = await this.agentContext!.getTaskContext(args.taskId);
+            return { content: [{ type: 'text', text: JSON.stringify(context, null, 2) }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      // ─── KNOWLEDGE LIFECYCLE TOOLS ───
+
+      this.server.tool(
+        'agentgit_update_knowledge',
+        'Partially update a knowledge graph node (content, tags, edges, confidence). Automatically reconciles bidirectional edge index.',
+        {
+          kbId: z.string().describe('The Knowledge Base item ID to update'),
+          content: z.string().optional().describe('New content (replaces existing)'),
+          tags: z.string().optional().describe('Comma-separated new tags (replaces existing)'),
+          edgesJson: z.string().optional().describe('JSON array of new GraphEdge objects (replaces existing edges)'),
+          confidence: z.number().optional().describe('New confidence score (0.0–1.0)')
+        },
+        async (args) => {
+          try {
+            const patch: any = {};
+            if (args.content !== undefined) patch.content = args.content;
+            if (args.tags !== undefined) patch.tags = args.tags.split(',').map(t => t.trim()).filter(Boolean);
+            if (args.edgesJson !== undefined) patch.edges = JSON.parse(args.edgesJson);
+            if (args.confidence !== undefined) patch.confidence = args.confidence;
+            await this.agentContext!.updateKnowledge(args.kbId, patch);
+            return { content: [{ type: 'text', text: `Successfully updated knowledge node: ${args.kbId}` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_delete_knowledge',
+        'Delete a knowledge graph node and clean up all bidirectional edge references on connected nodes.',
+        {
+          kbId: z.string().describe('The Knowledge Base item ID to delete')
+        },
+        async (args) => {
+          try {
+            await this.agentContext!.deleteKnowledge(args.kbId);
+            return { content: [{ type: 'text', text: `Successfully deleted knowledge node: ${args.kbId}` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_merge_knowledge',
+        'Fold one knowledge node into another: unions tags, concatenates content, re-points edges, averages confidence, deletes source.',
+        {
+          sourceId: z.string().describe('The knowledge node to fold (will be deleted)'),
+          targetId: z.string().describe('The knowledge node to merge into (will be preserved and enriched)')
+        },
+        async (args) => {
+          try {
+            await this.agentContext!.mergeKnowledge(args.sourceId, args.targetId);
+            return { content: [{ type: 'text', text: `Successfully merged ${args.sourceId} into ${args.targetId}. Source deleted.` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      // ─── GRAPH ANALYTICS TOOLS ───
+
+      this.server.tool(
+        'agentgit_node_centrality',
+        'Get degree centrality metrics for a knowledge node (inbound + outbound edge count). Higher = more connected hub.',
+        {
+          kbId: z.string().describe('The Knowledge Base item ID')
+        },
+        async (args) => {
+          try {
+            const result = await this.agentContext!.getNodeCentrality(args.kbId);
+            return { content: [{ type: 'text', text: `Node: ${result.kbId}\nInbound Edges: ${result.inbound}\nOutbound Edges: ${result.outbound}\nTotal Degree Centrality: ${result.totalDegree}` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      this.server.tool(
+        'agentgit_extract_subgraph',
+        'Extract a self-contained serializable subgraph from a root node — perfect for injecting into an LLM context window.',
+        {
+          rootId: z.string().describe('The root Knowledge Base item ID'),
+          maxDepth: z.number().optional().default(2).describe('Maximum traversal depth'),
+          direction: z.enum(['outbound', 'inbound', 'both']).optional().default('both').describe('Edge direction'),
+          edgeTypes: z.string().optional().describe('Comma-separated edge types to follow')
+        },
+        async (args) => {
+          try {
+            const filter: TraversalFilter = { direction: args.direction as any };
+            if (args.edgeTypes) {
+              filter.edgeTypes = args.edgeTypes.split(',').map(t => t.trim()) as any[];
+            }
+            const subgraph = await this.agentContext!.extractSubgraph(args.rootId, args.maxDepth, filter);
+            return { content: [{ type: 'text', text: JSON.stringify(subgraph, null, 2) }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+
+      // ─── CONFIDENCE DECAY TOOL ───
+
+      this.server.tool(
+        'agentgit_decay_confidence',
+        'Batch decay confidence on knowledge nodes older than a threshold. Multiplies existing confidence by the given factor.',
+        {
+          factor: z.number().describe('Decay multiplier (0.0–1.0). E.g., 0.9 reduces confidence by 10%.'),
+          olderThanIso: z.string().describe('ISO 8601 timestamp. Only nodes created before this date are affected.')
+        },
+        async (args) => {
+          try {
+            const olderThan = new Date(args.olderThanIso);
+            if (isNaN(olderThan.getTime())) throw new Error('Invalid ISO timestamp');
+            const result = await this.agentContext!.decayConfidence(args.factor, olderThan);
+            return { content: [{ type: 'text', text: `Confidence decay applied. ${result.decayedCount} nodes affected.` }] };
+          } catch (e: any) {
+            return { content: [{ type: 'text', text: `Error: ${e.message}` }], isError: true };
+          }
+        }
+      );
+    }
   }
 
   /**

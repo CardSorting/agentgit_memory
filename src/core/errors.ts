@@ -26,7 +26,8 @@ export type AgentGitErrorCode =
   | 'DB_NOT_READY'
   | 'LOCK_TIMEOUT'
   | 'FILE_LOCKED'
-  | 'WATCHER_ALREADY_RUNNING';
+  | 'WATCHER_ALREADY_RUNNING'
+  | 'INVALID_ARGUMENT';
 
 export class AgentGitError extends Error {
   constructor(

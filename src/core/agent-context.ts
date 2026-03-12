@@ -12,12 +12,31 @@ export interface AgentProfile {
   lastActive: admin.firestore.Timestamp;
 }
 
+export interface GraphEdge {
+  targetId: string;
+  type: 'supports' | 'contradicts' | 'blocks' | 'depends_on' | 'references';
+  weight?: number; // 0.0 to 1.0 relevance scalar
+}
+
 export interface KnowledgeBaseItem {
   itemId: string;
   type: 'fact' | 'vector' | 'rule';
   content: string;
+  tags: string[];                    
+  edges: GraphEdge[];                // Outbound edges
+  inboundEdges: GraphEdge[];         // Reverse index: edges pointing AT this node
+  embedding?: number[];              // Vector embeddings (e.g., 1536d for OpenAI)
+  confidence: number;                // 0.0–1.0 confidence score (default 1.0)
+  expiresAt?: admin.firestore.Timestamp; 
   metadata?: Record<string, any>;
   createdAt: admin.firestore.Timestamp;
+}
+
+export interface AgentBundle {
+  profile: AgentProfile;
+  taskContext?: TaskContext;
+  activeTasks: TaskItem[];
+  recentKnowledge: KnowledgeBaseItem[];
 }
 
 export interface TaskItem {
@@ -25,9 +44,48 @@ export interface TaskItem {
   agentId: string;
   status: 'pending' | 'active' | 'completed' | 'failed';
   description: string;
+  linkedKnowledgeIds?: string[];     // IDs of knowledge nodes explicitly relevant to this task
   result?: any;
   createdAt: admin.firestore.Timestamp;
   updatedAt: admin.firestore.Timestamp;
+}
+
+export interface TaskContext {
+  task: TaskItem;
+  resolvedGraph: KnowledgeBaseItem[]; // The multi-hop graph traversed from linkedKnowledgeIds
+}
+
+export interface TraversalFilter {
+  edgeTypes?: GraphEdge['type'][];
+  minWeight?: number;
+  direction?: 'outbound' | 'inbound' | 'both';
+}
+
+export interface SubgraphResult {
+  nodes: KnowledgeBaseItem[];
+  edges: { sourceId: string; targetId: string; type: string; weight?: number }[];
+}
+
+// ─── Vector Math Utilities ───
+
+function dotProduct(a: number[], b: number[]): number {
+  let sum = 0;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) sum += a[i]! * b[i]!;
+  return sum;
+}
+
+function magnitude(v: number[]): number {
+  let sum = 0;
+  for (const x of v) sum += x * x;
+  return Math.sqrt(sum);
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  const magA = magnitude(a);
+  const magB = magnitude(b);
+  if (magA === 0 || magB === 0) return 0;
+  return dotProduct(a, b) / (magA * magB);
 }
 
 /**
@@ -81,18 +139,162 @@ export class AgentContext {
     return this.db.collection(`${this.basePath}/knowledge_bases`);
   }
 
-  async addKnowledge(kbId: string, type: 'fact' | 'vector' | 'rule', content: string, metadata?: Record<string, any>): Promise<string> {
+  async addKnowledge(
+    kbId: string, 
+    type: 'fact' | 'vector' | 'rule', 
+    content: string, 
+    options: { tags?: string[]; edges?: GraphEdge[]; embedding?: number[]; confidence?: number; expiresAt?: admin.firestore.Timestamp; metadata?: Record<string, any> } = {}
+  ): Promise<string> {
     const kbRef = kbId === 'auto' ? this.kbCol.doc() : this.kbCol.doc(kbId);
+    const edges = options.edges || [];
     
     await kbRef.set({
       itemId: kbRef.id,
       type,
       content,
-      metadata,
+      tags: options.tags || [],
+      edges,
+      inboundEdges: [],
+      embedding: options.embedding || null,
+      confidence: options.confidence ?? 1.0,
+      expiresAt: options.expiresAt || null,
+      metadata: options.metadata || {},
       createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
+
+    // Build bidirectional index: write reverse edges on all targets
+    await this._syncOutboundEdges(kbRef.id, edges);
     
     return kbRef.id;
+  }
+
+  /**
+   * Partial update of a knowledge node. Reconciles bidirectional edge index.
+   */
+  async updateKnowledge(
+    kbId: string,
+    patch: { content?: string; tags?: string[]; edges?: GraphEdge[]; embedding?: number[]; confidence?: number; metadata?: Record<string, any> }
+  ): Promise<void> {
+    const doc = await this.kbCol.doc(kbId).get();
+    if (!doc.exists) throw new AgentGitError(`KB Item ${kbId} not found`, 'FILE_NOT_FOUND');
+
+    const existing = doc.data() as KnowledgeBaseItem;
+    const updatePayload: Record<string, any> = {};
+
+    if (patch.content !== undefined) updatePayload.content = patch.content;
+    if (patch.tags !== undefined) updatePayload.tags = patch.tags;
+    if (patch.embedding !== undefined) updatePayload.embedding = patch.embedding;
+    if (patch.confidence !== undefined) updatePayload.confidence = patch.confidence;
+    if (patch.metadata !== undefined) updatePayload.metadata = { ...existing.metadata, ...patch.metadata };
+
+    // If edges changed, reconcile the bidirectional index
+    if (patch.edges !== undefined) {
+      updatePayload.edges = patch.edges;
+      // Remove old reverse entries, add new ones
+      await this._removeOutboundEdges(kbId, existing.edges || []);
+      await this._syncOutboundEdges(kbId, patch.edges);
+    }
+
+    await this.kbCol.doc(kbId).update(updatePayload);
+  }
+
+  /**
+   * Delete a knowledge node and clean up all bidirectional edge references.
+   */
+  async deleteKnowledge(kbId: string): Promise<void> {
+    const doc = await this.kbCol.doc(kbId).get();
+    if (!doc.exists) throw new AgentGitError(`KB Item ${kbId} not found`, 'FILE_NOT_FOUND');
+
+    const existing = doc.data() as KnowledgeBaseItem;
+
+    // Remove this node's outbound edges from targets' inboundEdges
+    await this._removeOutboundEdges(kbId, existing.edges || []);
+
+    // Remove this node from any other node that points AT it (clean inbound references)
+    if (existing.inboundEdges && existing.inboundEdges.length > 0) {
+      for (const inEdge of existing.inboundEdges) {
+        try {
+          const sourceDoc = await this.kbCol.doc(inEdge.targetId).get();
+          if (sourceDoc.exists) {
+            const sourceData = sourceDoc.data() as KnowledgeBaseItem;
+            const cleanedEdges = (sourceData.edges || []).filter(e => e.targetId !== kbId);
+            await this.kbCol.doc(inEdge.targetId).update({ edges: cleanedEdges });
+          }
+        } catch (e) {
+          // Gracefully skip if source node already gone
+        }
+      }
+    }
+
+    await this.kbCol.doc(kbId).delete();
+  }
+
+  /**
+   * Merge two knowledge nodes. Folds source into target:
+   * - Unions tags
+   * - Concatenates content with separator
+   * - Re-points all edges from source to target
+   * - Deletes source
+   */
+  async mergeKnowledge(sourceId: string, targetId: string): Promise<void> {
+    const sourceDoc = await this.kbCol.doc(sourceId).get();
+    const targetDoc = await this.kbCol.doc(targetId).get();
+    if (!sourceDoc.exists) throw new AgentGitError(`Source KB ${sourceId} not found`, 'FILE_NOT_FOUND');
+    if (!targetDoc.exists) throw new AgentGitError(`Target KB ${targetId} not found`, 'FILE_NOT_FOUND');
+
+    const source = sourceDoc.data() as KnowledgeBaseItem;
+    const target = targetDoc.data() as KnowledgeBaseItem;
+
+    // Union tags
+    const mergedTags = Array.from(new Set([...target.tags, ...source.tags]));
+
+    // Concatenate content
+    const mergedContent = `${target.content}\n---\n${source.content}`;
+
+    // Merge edges: combine both, filter self-references and duplicates
+    const mergedEdges = [...target.edges];
+    for (const e of source.edges) {
+      if (e.targetId !== targetId && !mergedEdges.some(m => m.targetId === e.targetId && m.type === e.type)) {
+        mergedEdges.push(e);
+      }
+    }
+    // Remove any edge pointing to the source (it's about to be deleted)
+    const cleanedEdges = mergedEdges.filter(e => e.targetId !== sourceId);
+
+    // Average confidence
+    const mergedConfidence = (target.confidence + source.confidence) / 2;
+
+    // Re-point any node that was pointing at source to now point at target
+    if (source.inboundEdges && source.inboundEdges.length > 0) {
+      for (const inEdge of source.inboundEdges) {
+        if (inEdge.targetId === targetId) continue; // skip self
+        try {
+          const referrerDoc = await this.kbCol.doc(inEdge.targetId).get();
+          if (referrerDoc.exists) {
+            const referrerData = referrerDoc.data() as KnowledgeBaseItem;
+            const updatedEdges = referrerData.edges.map(e =>
+              e.targetId === sourceId ? { ...e, targetId } : e
+            );
+            await this.kbCol.doc(inEdge.targetId).update({ edges: updatedEdges });
+          }
+        } catch (e) { /* gracefully skip */ }
+      }
+    }
+
+    // Update target with merged data
+    await this._removeOutboundEdges(targetId, target.edges || []);
+    await this.kbCol.doc(targetId).update({
+      content: mergedContent,
+      tags: mergedTags,
+      edges: cleanedEdges,
+      confidence: mergedConfidence,
+      metadata: { ...target.metadata, ...source.metadata, mergedFrom: sourceId }
+    });
+    await this._syncOutboundEdges(targetId, cleanedEdges);
+
+    // Delete source (this also cleans its outbound edges)
+    await this._removeOutboundEdges(sourceId, source.edges || []);
+    await this.kbCol.doc(sourceId).delete();
   }
 
   async getKnowledge(kbId: string): Promise<KnowledgeBaseItem> {
@@ -101,9 +303,293 @@ export class AgentContext {
     return doc.data() as KnowledgeBaseItem;
   }
 
+  // ─── BIDIRECTIONAL EDGE MANAGEMENT ───
+
+  /**
+   * Write reverse index entries: for each outbound edge A→B, add an inboundEdge on B pointing back to A.
+   */
+  private async _syncOutboundEdges(sourceId: string, edges: GraphEdge[]): Promise<void> {
+    for (const edge of edges) {
+      try {
+        const targetRef = this.kbCol.doc(edge.targetId);
+        const targetDoc = await targetRef.get();
+        if (targetDoc.exists) {
+          await targetRef.update({
+            inboundEdges: admin.firestore.FieldValue.arrayUnion({
+              targetId: sourceId,
+              type: edge.type,
+              weight: edge.weight ?? 1.0
+            })
+          });
+        }
+      } catch (e) {
+        // Target node might not exist yet; gracefully skip
+      }
+    }
+  }
+
+  /**
+   * Remove reverse index entries when outbound edges are deleted or changed.
+   */
+  private async _removeOutboundEdges(sourceId: string, edges: GraphEdge[]): Promise<void> {
+    for (const edge of edges) {
+      try {
+        const targetRef = this.kbCol.doc(edge.targetId);
+        const targetDoc = await targetRef.get();
+        if (targetDoc.exists) {
+          await targetRef.update({
+            inboundEdges: admin.firestore.FieldValue.arrayRemove({
+              targetId: sourceId,
+              type: edge.type,
+              weight: edge.weight ?? 1.0
+            })
+          });
+        }
+      } catch (e) {
+        // Gracefully skip
+      }
+    }
+  }
+
+  // ─── GRAPH TRAVERSAL (Enhanced) ───
+
+  /**
+   * Deep multi-hop graph traversal with directional and filter support.
+   * 
+   * @param startId - Starting knowledge node ID
+   * @param maxDepth - Maximum hops (default 2)
+   * @param filter - Optional filter: edgeTypes, minWeight, direction ('outbound' | 'inbound' | 'both')
+   */
+  async traverseGraph(startId: string, maxDepth: number = 2, filter?: TraversalFilter): Promise<KnowledgeBaseItem[]> {
+    const visited = new Set<string>();
+    const results: KnowledgeBaseItem[] = [];
+    const direction = filter?.direction || 'outbound';
+    
+    const traverse = async (currentId: string, depth: number) => {
+      if (depth > maxDepth || visited.has(currentId)) return;
+      visited.add(currentId);
+
+      try {
+        const node = await this.getKnowledge(currentId);
+        results.push(node);
+
+        // Collect edges to follow based on direction
+        let edgesToFollow: GraphEdge[] = [];
+
+        if (direction === 'outbound' || direction === 'both') {
+          edgesToFollow = [...(node.edges || [])];
+        }
+        if (direction === 'inbound' || direction === 'both') {
+          edgesToFollow = [...edgesToFollow, ...(node.inboundEdges || [])];
+        }
+
+        // Apply edge type filter
+        if (filter?.edgeTypes && filter.edgeTypes.length > 0) {
+          edgesToFollow = edgesToFollow.filter(e => filter.edgeTypes!.includes(e.type));
+        }
+
+        // Apply minimum weight filter
+        if (filter?.minWeight !== undefined) {
+          edgesToFollow = edgesToFollow.filter(e => (e.weight ?? 1.0) >= filter.minWeight!);
+        }
+
+        if (edgesToFollow.length > 0) {
+          await Promise.all(edgesToFollow.map(e => traverse(e.targetId, depth + 1)));
+        }
+      } catch (e) {
+        // Node might have been deleted or expired, gracefully continue traversal
+        console.warn(`Traverse Error on ${currentId}: ${(e as Error).message}`);
+      }
+    };
+
+    await traverse(startId, 0);
+    return results;
+  }
+
+  // ─── GRAPH ANALYTICS ───
+
+  /**
+   * Degree centrality: count of inbound + outbound edges.
+   * Higher score = more connected "hub" node.
+   */
+  async getNodeCentrality(kbId: string): Promise<{ kbId: string; inbound: number; outbound: number; totalDegree: number }> {
+    const node = await this.getKnowledge(kbId);
+    const inbound = (node.inboundEdges || []).length;
+    const outbound = (node.edges || []).length;
+    return { kbId, inbound, outbound, totalDegree: inbound + outbound };
+  }
+
+  /**
+   * Extract a self-contained subgraph from a root node, suitable for serialization / LLM context injection.
+   */
+  async extractSubgraph(rootId: string, maxDepth: number = 2, filter?: TraversalFilter): Promise<SubgraphResult> {
+    const nodes = await this.traverseGraph(rootId, maxDepth, filter);
+    const nodeIds = new Set(nodes.map(n => n.itemId));
+    const edges: SubgraphResult['edges'] = [];
+
+    for (const node of nodes) {
+      for (const e of (node.edges || [])) {
+        if (nodeIds.has(e.targetId)) {
+          edges.push({ sourceId: node.itemId, targetId: e.targetId, type: e.type, weight: e.weight ?? 1.0 });
+        }
+      }
+    }
+
+    return { nodes, edges };
+  }
+
+  // ─── CONFIDENCE DECAY ───
+
+  /**
+   * Batch decay: multiply confidence by `factor` on all nodes older than `olderThan` date.
+   * E.g., decayConfidence(0.9, new Date('2024-01-01')) reduces confidence by 10% for old nodes.
+   */
+  async decayConfidence(factor: number, olderThan: Date): Promise<{ decayedCount: number }> {
+    if (factor < 0 || factor > 1) throw new AgentGitError('Decay factor must be between 0.0 and 1.0', 'INVALID_ARGUMENT');
+
+    const threshold = admin.firestore.Timestamp.fromDate(olderThan);
+    const snapshot = await this.kbCol
+      .where('createdAt', '<', threshold)
+      .get();
+
+    let decayedCount = 0;
+    const CHUNK_SIZE = 400;
+    let batch = this.db.batch();
+    let opsCount = 0;
+
+    for (const doc of snapshot.docs) {
+      const data = doc.data() as KnowledgeBaseItem;
+      const currentConfidence = data.confidence ?? 1.0;
+      const newConfidence = Math.max(0, currentConfidence * factor);
+
+      batch.update(doc.ref, { confidence: newConfidence });
+      decayedCount++;
+      opsCount++;
+
+      if (opsCount >= CHUNK_SIZE) {
+        await batch.commit();
+        batch = this.db.batch();
+        opsCount = 0;
+      }
+    }
+
+    if (opsCount > 0) await batch.commit();
+    return { decayedCount };
+  }
+
+  // ─── SEARCH (Enhanced with Cosine Similarity) ───
+
+  /**
+   * Search knowledge graph nodes.
+   * When a queryEmbedding is provided and candidates have embeddings,
+   * ranks by cosine similarity. Otherwise falls back to substring matching.
+   */
+  async searchKnowledge(
+    query: string, 
+    tags?: string[], 
+    limit: number = 20,
+    queryEmbedding?: number[]
+  ): Promise<KnowledgeBaseItem[]> {
+    let q: admin.firestore.Query = this.kbCol;
+    
+    // Only take un-expired documents
+    q = q.where('expiresAt', '==', null);
+
+    if (tags && tags.length > 0) {
+      q = q.where('tags', 'array-contains-any', tags);
+    }
+
+    const snap = await q.orderBy('createdAt', 'desc').get();
+    let candidates = snap.docs.map(d => d.data() as KnowledgeBaseItem);
+
+    // If vector search is available, rank by cosine similarity
+    if (queryEmbedding && queryEmbedding.length > 0) {
+      const scored = candidates
+        .filter(c => c.embedding && c.embedding.length > 0)
+        .map(c => ({
+          item: c,
+          similarity: cosineSimilarity(queryEmbedding, c.embedding!)
+        }))
+        .sort((a, b) => b.similarity - a.similarity);
+
+      // Include items without embeddings at the end (substring fallback)
+      const withoutEmbeddings = candidates.filter(c => !c.embedding || c.embedding.length === 0);
+      
+      if (query && query.trim()) {
+        const qLower = query.toLowerCase();
+        const filtered = withoutEmbeddings.filter(c => c.content.toLowerCase().includes(qLower));
+        return [...scored.map(s => s.item), ...filtered].slice(0, limit);
+      }
+      
+      return [...scored.map(s => s.item), ...withoutEmbeddings].slice(0, limit);
+    }
+
+    // Fallback: substring match
+    if (query && query.trim()) {
+      const qLower = query.toLowerCase();
+      candidates = candidates.filter(c => c.content.toLowerCase().includes(qLower));
+    }
+
+    return candidates.slice(0, limit);
+  }
+
+  /** 
+   * Fetch holistic intelligence bundle allowing an agent an immediate,
+   * single-read capability to establish its cognitive state.
+   */
+  async getAgentBundle(agentId: string): Promise<AgentBundle> {
+    const profile = await this.getAgent(agentId);
+    
+    // Grab all active/pending tasks for this specific agent
+    const tasksSnap = await this.tasksCol
+      .where('agentId', '==', agentId)
+      .where('status', 'in', ['pending', 'active'])
+      .get();
+    const activeTasks = tasksSnap.docs.map(d => d.data() as TaskItem);
+
+    // Pull domains/tags relevant to the agent's permissions or general system status
+    const recentKBSnap = await this.kbCol
+      .where('expiresAt', '==', null)
+      .orderBy('createdAt', 'desc')
+      .limit(10)
+      .get();
+    
+    const recentKnowledge = recentKBSnap.docs.map(d => d.data() as KnowledgeBaseItem);
+
+    return { profile, activeTasks, recentKnowledge };
+  }
+
   async queryKnowledge(type: 'fact' | 'vector' | 'rule', limit: number = 10): Promise<KnowledgeBaseItem[]> {
     const snapshot = await this.kbCol.where('type', '==', type).limit(limit).get();
     return snapshot.docs.map(doc => doc.data() as KnowledgeBaseItem);
+  }
+
+  /** 
+   * Pre-fetches a task and automatically traverses the knowledge graph 
+   * starting from the task's explicitly linked knowledge requirements.
+   */
+  async getTaskContext(taskId: string): Promise<TaskContext> {
+    const task = await this.getTask(taskId);
+    let resolvedGraph: KnowledgeBaseItem[] = [];
+
+    if (task.linkedKnowledgeIds && task.linkedKnowledgeIds.length > 0) {
+      // Traverse graph starting from all linked points simultaneously (max depth 2 for sanity)
+      const graphPromises = task.linkedKnowledgeIds.map(kbId => this.traverseGraph(kbId, 2));
+      const nestedResults = await Promise.all(graphPromises);
+      
+      // Deduplicate the graph resolution
+      const seen = new Set<string>();
+      for (const results of nestedResults) {
+        for (const item of results) {
+          if (!seen.has(item.itemId)) {
+            seen.add(item.itemId);
+            resolvedGraph.push(item);
+          }
+        }
+      }
+    }
+
+    return { task, resolvedGraph };
   }
 
   // ─── TASKS ───
@@ -111,13 +597,14 @@ export class AgentContext {
     return this.db.collection(`${this.basePath}/tasks`);
   }
 
-  async spawnTask(taskId: string, agentId: string, description: string): Promise<void> {
+  async spawnTask(taskId: string, agentId: string, description: string, linkedKnowledgeIds?: string[]): Promise<void> {
     const ref = this.tasksCol.doc(taskId);
     await ref.set({
       taskId,
       agentId,
       status: 'pending',
       description,
+      linkedKnowledgeIds: linkedKnowledgeIds || [],
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
